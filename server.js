@@ -2250,10 +2250,79 @@ function extractVastContent(tagXml) {
     .trim();
 }
 
+function buildVastMirrorUrl(mediaUrl) {
+  try {
+    const u = new URL(mediaUrl);
+    if (/\.bxcdn\.net$/i.test(u.hostname)) {
+      return 'https://z6v2p9a8.bkcdn.net' + u.pathname + u.search;
+    }
+  } catch (e) {}
+  return null;
+}
+
+async function probePlayableVideo(url, timeoutMs = 2500) {
+  if (!url) return false;
+  try {
+    let resp = await fetch(url, {
+      method: 'HEAD',
+      headers: { 'Referer': 'https://streamxvault.online/' },
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: 'follow'
+    });
+    if (resp.status === 405) {
+      resp = await fetch(url, {
+        method: 'GET',
+        headers: { 'Range': 'bytes=0-0', 'Referer': 'https://streamxvault.online/' },
+        signal: AbortSignal.timeout(timeoutMs),
+        redirect: 'follow'
+      });
+    }
+    if (!resp.ok) return false;
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    if (ct && !ct.startsWith('video/') && !ct.includes('octet-stream')) return false;
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+const vastMediaRegistry = new Map();
+const VAST_MEDIA_TTL_MS = 15 * 60 * 1000;
+
+function registerVastMedia(url) {
+  if (!url || typeof url !== 'string' || !url.startsWith('https://')) return null;
+  const now = Date.now();
+  for (const [k, entry] of vastMediaRegistry) {
+    if (now - entry.ts > VAST_MEDIA_TTL_MS) vastMediaRegistry.delete(k);
+  }
+  for (const [k, entry] of vastMediaRegistry) {
+    if (entry.url === url) {
+      entry.ts = now;
+      return k;
+    }
+  }
+  if (vastMediaRegistry.size >= 50) {
+    const oldestKey = vastMediaRegistry.keys().next().value;
+    if (oldestKey) vastMediaRegistry.delete(oldestKey);
+  }
+  const token = crypto.randomBytes(12).toString('hex');
+  vastMediaRegistry.set(token, { url, ts: now });
+  return token;
+}
+
+function attachVastProxy(adData) {
+  if (!adData || !adData.mediaUrl) return adData;
+  const token = registerVastMedia(adData.mediaUrl);
+  if (token) adData.proxyMediaUrl = '/api/vast/media/' + token;
+  return adData;
+}
+
 async function resolveVast(tagUrl, clientIp, userAgent, referer) {
   const result = {
     hasAd: false,
     mediaUrl: null,
+    fallbackMediaUrl: null,
+    proxyMediaUrl: null,
     clickUrl: null,
     impressions: [],
     clickTracking: [],
@@ -2329,17 +2398,43 @@ async function resolveVast(tagUrl, clientIp, userAgent, referer) {
         result.duration = Math.round((parts[0] * 3600) + (parts[1] * 60) + parts[2]);
       }
 
-      // Collect MediaFile
+      // Collect MediaFile candidates, preferring progressive MP4 playable directly in HTML5 <video>
       const mediaTags = xml.match(/<MediaFile[^>]*>[\s\S]*?<\/MediaFile>/gi) || [];
+      const candidates = [];
       for (const t of mediaTags) {
         const mUrl = extractVastContent(t);
-        if (mUrl.startsWith('http') && (mUrl.endsWith('.mp4') || mUrl.includes('.mp4') || mUrl.includes('video') || mUrl.includes('.webm') || mUrl.includes('.m3u8'))) {
-          result.mediaUrl = mUrl;
+        if (!mUrl || !mUrl.startsWith('http')) continue;
+        const openTag = (t.match(/<MediaFile[^>]*>/i) || [''])[0];
+        const typeMatch = openTag.match(/type=["']([^"']+)["']/i);
+        const mime = typeMatch ? typeMatch[1].toLowerCase() : '';
+        if (mime.includes('mpegurl') || /\.m3u8(\?|$)/i.test(mUrl) || mime.includes('javascript') || mime.includes('flash')) {
+          continue;
+        }
+        const isMp4 = mime.includes('mp4') || /\.mp4(\?|$)/i.test(mUrl);
+        const isWebm = mime.includes('webm') || /\.webm(\?|$)/i.test(mUrl);
+        if (isMp4 || isWebm || mUrl.includes('video')) {
+          candidates.push({ url: mUrl, score: isMp4 ? 2 : (isWebm ? 1 : 0) });
+        }
+      }
+      candidates.sort((a, b) => b.score - a.score);
+
+      for (const cand of candidates) {
+        const mirrorUrl = buildVastMirrorUrl(cand.url);
+        if (mirrorUrl && await probePlayableVideo(mirrorUrl)) {
+          result.mediaUrl = mirrorUrl;
+          result.fallbackMediaUrl = cand.url;
+          result.hasAd = true;
+          break;
+        }
+        if (await probePlayableVideo(cand.url)) {
+          result.mediaUrl = cand.url;
+          result.fallbackMediaUrl = mirrorUrl || null;
           result.hasAd = true;
           break;
         }
       }
       if (result.hasAd) {
+        attachVastProxy(result);
         break;
       }
 
@@ -2372,11 +2467,58 @@ let vastAdCache = {
 const VAST_CACHE_TTL_MS = 45 * 1000; // 45s fresh cache
 const VAST_FALLBACK_TTL_MS = 10 * 60 * 1000; // 10 min fallback for returning visitors
 
+app.get('/api/vast/media/:token', async (req, res) => {
+  const token = String(req.params.token || '').trim();
+  const entry = vastMediaRegistry.get(token);
+  if (!entry || (Date.now() - entry.ts) > VAST_MEDIA_TTL_MS) {
+    vastMediaRegistry.delete(token);
+    return res.status(404).end();
+  }
+  const ac = new AbortController();
+  const timeoutId = setTimeout(() => ac.abort(), 20000);
+  req.on('close', () => { clearTimeout(timeoutId); ac.abort(); });
+
+  try {
+    const reqHeaders = {
+      'User-Agent': req.headers['user-agent'] || 'Mozilla/5.0',
+      'Referer': 'https://streamxvault.online/'
+    };
+    if (req.headers.range) reqHeaders['Range'] = req.headers.range;
+    const upstream = await fetch(entry.url, { headers: reqHeaders, signal: ac.signal, redirect: 'follow' });
+    clearTimeout(timeoutId);
+    if (!upstream.ok && upstream.status !== 206) {
+      return res.status(502).end();
+    }
+    res.status(upstream.status);
+    res.setHeader('Content-Type', upstream.headers.get('content-type') || 'video/mp4');
+    res.setHeader('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    const cl = upstream.headers.get('content-length');
+    const cr = upstream.headers.get('content-range');
+    if (cl) res.setHeader('Content-Length', cl);
+    if (cr) res.setHeader('Content-Range', cr);
+    if (!upstream.body) return res.end();
+    if (typeof upstream.body.pipe === 'function') {
+      upstream.body.on('error', () => { if (!res.headersSent) res.status(502).end(); else res.end(); });
+      upstream.body.pipe(res);
+    } else {
+      const { Readable } = require('stream');
+      const nodeStream = Readable.fromWeb(upstream.body);
+      nodeStream.on('error', () => { if (!res.headersSent) res.status(502).end(); else res.end(); });
+      nodeStream.pipe(res);
+    }
+  } catch (e) {
+    clearTimeout(timeoutId);
+    if (!res.headersSent) res.status(502).end();
+  }
+});
+
 app.get('/api/vast/preroll', async (req, res) => {
   try {
     const now = Date.now();
     // Fast path: return fresh cached ad immediately for instant preroll loading
     if (vastAdCache.data && vastAdCache.data.hasAd && (now - vastAdCache.timestamp) < VAST_CACHE_TTL_MS) {
+      attachVastProxy(vastAdCache.data);
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
       return res.json(vastAdCache.data);
     }
@@ -2386,9 +2528,11 @@ app.get('/api/vast/preroll', async (req, res) => {
                      req.socket.remoteAddress;
     const userAgent = req.headers['user-agent'];
     const referer = req.headers['referer'] || 'https://streamxvault.online/';
-    const vastTagUrl = 'https://s.magsrv.com/v1/vast.php?idz=6047230&ex-av=name';
-
-    const adData = await resolveVast(vastTagUrl, clientIp, userAgent, referer);
+    const cb = Date.now();
+    let adData = await resolveVast(`https://s.magsrv.com/v1/vast.php?idz=6047230&ex-av=name&cb=${cb}`, clientIp, userAgent, referer);
+    if (!adData || !adData.hasAd) {
+      adData = await resolveVast(`https://s.pemsrv.com/v1/vast.php?idz=6047230&ex-av=name&cb=${cb + 1}`, clientIp, userAgent, referer);
+    }
 
     if (adData && adData.hasAd) {
       vastAdCache = { data: adData, timestamp: now };
@@ -2398,6 +2542,7 @@ app.get('/api/vast/preroll', async (req, res) => {
 
     // Fallback: If network returned empty (due to temporary frequency cap), use warm cached ad if available
     if (vastAdCache.data && vastAdCache.data.hasAd && (now - vastAdCache.timestamp) < VAST_FALLBACK_TTL_MS) {
+      attachVastProxy(vastAdCache.data);
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
       return res.json(vastAdCache.data);
     }
@@ -2407,6 +2552,7 @@ app.get('/api/vast/preroll', async (req, res) => {
   } catch (err) {
     console.error('[VAST Route Error]:', err.message);
     if (vastAdCache.data && vastAdCache.data.hasAd) {
+      attachVastProxy(vastAdCache.data);
       return res.json(vastAdCache.data);
     }
     res.json({ hasAd: false });

@@ -346,12 +346,21 @@
   align-items: center;
   justify-content: center;
   user-select: none;
+  opacity: 1;
+  transition: opacity 0.15s ease;
+}
+
+.sxv-preroll-overlay.sxv-preroll-preparing {
+  background: transparent;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .sxv-preroll-video {
   width: 100%;
   height: 100%;
   object-fit: contain;
+  display: block;
   background: #000;
   cursor: pointer;
 }

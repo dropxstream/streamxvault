@@ -266,14 +266,14 @@ window.initNetflixPlayer = function(videoSrc, thumbUrl) {
       try {
         adData = await Promise.race([
           prerollAdPromise,
-          new Promise(r => setTimeout(() => r({ hasAd: false }), 4500))
+          new Promise(r => setTimeout(() => r({ hasAd: false }), 2500))
         ]);
       } catch (e) {
         adData = { hasAd: false };
       }
 
-      if (adData && adData.hasAd && adData.mediaUrl) {
-        debugLog('Playing VAST Pre-roll ad: ' + adData.mediaUrl);
+      if (adData && adData.hasAd && (adData.mediaUrl || adData.fallbackMediaUrl || adData.proxyMediaUrl)) {
+        debugLog('Playing VAST Pre-roll ad: ' + (adData.mediaUrl || adData.fallbackMediaUrl || adData.proxyMediaUrl));
         playPrerollAd(adData, () => {
           isPrerollActive = false;
           startActualPlayback();
@@ -294,21 +294,29 @@ window.initNetflixPlayer = function(videoSrc, thumbUrl) {
   }
 
   function playPrerollAd(adData, onComplete) {
+    const candidates = [adData.mediaUrl, adData.fallbackMediaUrl, adData.proxyMediaUrl]
+      .filter((u, idx, arr) => typeof u === 'string' && u.length > 0 && arr.indexOf(u) === idx);
+    if (!candidates.length) {
+      onComplete();
+      return;
+    }
+
     isPrerollActive = true;
-    container.classList.remove('loading');
+    container.classList.add('loading');
     container.classList.remove('paused');
 
     const existing = document.getElementById('sxv-preroll');
     if (existing) existing.remove();
 
+    const initialDur = (adData.duration && Number(adData.duration) > 0) ? Number(adData.duration) : null;
     const prerollOverlay = document.createElement('div');
     prerollOverlay.id = 'sxv-preroll';
-    prerollOverlay.className = 'sxv-preroll-overlay';
+    prerollOverlay.className = 'sxv-preroll-overlay sxv-preroll-preparing';
 
     prerollOverlay.innerHTML = `
       <video id="sxv-preroll-video" class="sxv-preroll-video" playsinline webkit-playsinline preload="auto"></video>
       <div class="sxv-preroll-topbar">
-        <span class="sxv-preroll-badge" id="sxv-preroll-badge">Ad · ${adData.duration || 30}s</span>
+        <span class="sxv-preroll-badge" id="sxv-preroll-badge">${initialDur ? `Ad · ${initialDur}s` : 'Ad'}</span>
         ${adData.clickUrl ? `<a href="${encodeURI(adData.clickUrl)}" target="_blank" rel="noopener noreferrer" class="sxv-preroll-cta" id="sxv-preroll-cta">Visit Sponsor ↗</a>` : ''}
       </div>
       <div class="sxv-preroll-bottombar">
@@ -335,26 +343,36 @@ window.initNetflixPlayer = function(videoSrc, thumbUrl) {
       urls.forEach(url => {
         if (!url) return;
         try {
-          if (navigator.sendBeacon) {
-            navigator.sendBeacon(url);
-          } else {
-            (new Image()).src = url;
-          }
-        } catch (e) {
-          try { (new Image()).src = url; } catch (err) {}
-        }
+          const img = new Image();
+          img.referrerPolicy = 'no-referrer-when-downgrade';
+          img.src = url;
+        } catch (e) {}
       });
     }
 
     let finished = false;
+    let sourceIdx = 0;
+    let attemptId = 0;
+    let hasVideoFrame = false;
+    let lastProgressAt = Date.now();
+    let lastObservedTime = 0;
+    let sourceTimer = null;
+    let stallWatchdog = null;
+
+    function clearSourceTimers() {
+      if (sourceTimer) { clearTimeout(sourceTimer); sourceTimer = null; }
+      if (stallWatchdog) { clearInterval(stallWatchdog); stallWatchdog = null; }
+    }
+
     function finishPreroll() {
       if (finished) return;
       finished = true;
       clearInterval(skipInterval);
-      clearTimeout(stallTimer);
+      clearSourceTimers();
+      container.classList.remove('loading');
       try {
         adVideo.pause();
-        adVideo.src = '';
+        adVideo.removeAttribute('src');
         adVideo.load();
       } catch (e) {}
       if (prerollOverlay && prerollOverlay.parentNode) {
@@ -362,6 +380,30 @@ window.initNetflixPlayer = function(videoSrc, thumbUrl) {
       }
       isPrerollActive = false;
       onComplete();
+    }
+
+    function revealAdOverlay() {
+      if (finished || hasVideoFrame) return;
+      if (adVideo.readyState >= 2 && adVideo.videoWidth > 0 && adVideo.videoHeight > 0) {
+        hasVideoFrame = true;
+        clearTimeout(sourceTimer);
+        sourceTimer = null;
+        container.classList.remove('loading');
+        prerollOverlay.classList.remove('sxv-preroll-preparing');
+      }
+    }
+
+    function tryNextSourceOrFinish(reason) {
+      if (finished) return;
+      clearSourceTimers();
+      sourceIdx++;
+      if (sourceIdx < candidates.length) {
+        console.warn('[StreamX VAST] ' + reason + '; trying fallback source #' + sourceIdx);
+        loadSourceAt(sourceIdx);
+      } else {
+        console.warn('[StreamX VAST] ' + reason + '; bypassing to content');
+        finishPreroll();
+      }
     }
 
     function updateSoundIcons() {
@@ -415,7 +457,7 @@ window.initNetflixPlayer = function(videoSrc, thumbUrl) {
     updateSkipUI();
 
     const skipInterval = setInterval(() => {
-      if (!adVideo.paused) {
+      if (hasVideoFrame && !adVideo.paused && adVideo.readyState >= 2 && adVideo.currentTime > 0) {
         skipRemaining--;
         updateSkipUI();
         if (skipRemaining <= 0) {
@@ -424,8 +466,41 @@ window.initNetflixPlayer = function(videoSrc, thumbUrl) {
       }
     }, 1000);
 
+    function updateBadge() {
+      if (!badge) return;
+      const dur = (adVideo.duration && isFinite(adVideo.duration) && adVideo.duration > 0)
+        ? adVideo.duration
+        : initialDur;
+      if (dur) {
+        const rem = Math.max(0, Math.ceil(dur - (adVideo.currentTime || 0)));
+        badge.textContent = `Ad · ${rem}s`;
+      } else {
+        badge.textContent = 'Ad';
+      }
+    }
+
     let impFired = false;
+    adVideo.addEventListener('loadedmetadata', () => {
+      updateBadge();
+      if (adVideo.readyState >= 2 && (adVideo.videoWidth === 0 || adVideo.videoHeight === 0)) {
+        tryNextSourceOrFinish('Ad video has no video track');
+      }
+    });
+    adVideo.addEventListener('loadeddata', () => {
+      if (adVideo.videoWidth === 0 || adVideo.videoHeight === 0) {
+        tryNextSourceOrFinish('Ad video loaded with zero frame dimensions');
+        return;
+      }
+      revealAdOverlay();
+    });
+    adVideo.addEventListener('canplay', revealAdOverlay);
     adVideo.addEventListener('playing', () => {
+      if (adVideo.readyState >= 2 && (adVideo.videoWidth === 0 || adVideo.videoHeight === 0)) {
+        tryNextSourceOrFinish('Ad playback started without video track');
+        return;
+      }
+      revealAdOverlay();
+      lastProgressAt = Date.now();
       if (!impFired) {
         impFired = true;
         pingBeacons(adData.impressions);
@@ -433,42 +508,72 @@ window.initNetflixPlayer = function(videoSrc, thumbUrl) {
     });
 
     adVideo.addEventListener('timeupdate', () => {
-      if (badge) {
-        const dur = (adVideo.duration && !isNaN(adVideo.duration)) ? adVideo.duration : (adData.duration || 30);
-        const rem = Math.max(0, Math.ceil(dur - (adVideo.currentTime || 0)));
-        badge.textContent = `Ad · ${rem}s`;
+      if (adVideo.currentTime > lastObservedTime + 0.01) {
+        lastObservedTime = adVideo.currentTime;
+        lastProgressAt = Date.now();
+        if (adVideo.videoWidth > 0) revealAdOverlay();
       }
+      updateBadge();
     });
 
     adVideo.addEventListener('ended', finishPreroll);
-    adVideo.addEventListener('error', (e) => {
-      console.warn('[StreamX VAST] Ad video playback error, bypassing to content', e);
-      finishPreroll();
+    adVideo.addEventListener('error', () => {
+      if (finished || !adVideo.getAttribute('src')) return;
+      tryNextSourceOrFinish('Ad video playback error');
     });
 
-    const stallTimer = setTimeout(() => {
-      if (adVideo.currentTime === 0 && adVideo.paused) {
-        console.warn('[StreamX VAST] Ad video stalled, bypassing to content');
-        finishPreroll();
+    function loadSourceAt(idx) {
+      if (finished) return;
+      const myAttempt = ++attemptId;
+      hasVideoFrame = false;
+      lastObservedTime = 0;
+      lastProgressAt = Date.now();
+      container.classList.add('loading');
+      prerollOverlay.classList.add('sxv-preroll-preparing');
+
+      clearSourceTimers();
+      sourceTimer = setTimeout(() => {
+        if (finished || myAttempt !== attemptId) return;
+        if (!hasVideoFrame || adVideo.readyState < 2 || adVideo.videoWidth === 0) {
+          tryNextSourceOrFinish('Ad video failed to render frame within 3.5s');
+        }
+      }, 3500);
+
+      stallWatchdog = setInterval(() => {
+        if (finished || myAttempt !== attemptId) return;
+        if (hasVideoFrame && !adVideo.paused && (Date.now() - lastProgressAt) > 6000) {
+          console.warn('[StreamX VAST] Ad video stalled mid-playback, bypassing to content');
+          finishPreroll();
+        }
+      }, 1000);
+
+      adVideo.src = candidates[idx];
+      adVideo.volume = video.volume || 1;
+      adVideo.muted = video.muted;
+      updateSoundIcons();
+      adVideo.load();
+
+      const playPromise = adVideo.play();
+      if (playPromise !== undefined) {
+        playPromise.catch(err => {
+          if (finished || myAttempt !== attemptId) return;
+          if (err && err.name === 'NotAllowedError') {
+            debugLog('Ad play unmuted blocked (' + err.name + '), falling back to muted');
+            adVideo.muted = true;
+            adVideo.setAttribute('muted', '');
+            adVideo.defaultMuted = true;
+            updateSoundIcons();
+            adVideo.play().catch(() => {
+              if (myAttempt === attemptId) tryNextSourceOrFinish('Ad muted playback blocked');
+            });
+          } else if (err && err.name !== 'AbortError') {
+            tryNextSourceOrFinish('Ad play rejected (' + (err.name || 'error') + ')');
+          }
+        });
       }
-    }, 8000);
-
-    adVideo.src = adData.mediaUrl;
-    adVideo.volume = video.volume || 1;
-    adVideo.muted = video.muted;
-    updateSoundIcons();
-
-    const playPromise = adVideo.play();
-    if (playPromise !== undefined) {
-      playPromise.catch(err => {
-        debugLog('Ad play unmuted blocked (' + err.name + '), falling back to muted');
-        adVideo.muted = true;
-        adVideo.setAttribute('muted', '');
-        adVideo.defaultMuted = true;
-        updateSoundIcons();
-        adVideo.play().catch(finishPreroll);
-      });
     }
+
+    loadSourceAt(0);
   }
 
 

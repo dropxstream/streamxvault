@@ -303,19 +303,22 @@
     });
   </script>
   
-  <!-- ExoClick Ads Provider -->
-  <script async type="application/javascript" src="https://a.magsrv.com/ad-provider.js"></script> 
-  
-  <!-- Desktop Ad -->
-  <ins class="eas6a97888e35" data-zoneid="6047238" data-keywords="keywords" data-sub="123450000" data-ex-av="name"></ins> 
-  <script>(AdProvider = window.AdProvider || []).push({"serve": {}});</script>
-  
-  <!-- Mobile Ad -->
-  <ins class="eas6a97888e33" data-zoneid="6047232" data-keywords="keywords" data-sub="123450000" data-ex-av="name"></ins> 
-  <script>(AdProvider = window.AdProvider || []).push({"serve": {}});</script>
-
-  <!-- Multi-Format Ad -->
-  <ins class="eas6a97888e38" data-zoneid="6071538"></ins> 
+  <!-- ExoClick Ads Provider & Device-Targeted Interstitial + Multi-Format -->
+  <script>
+    (function() {
+      var isMobile = /Android|BlackBerry|iPhone|iPad|iPod|Opera Mini|IEMobile|WebOS|Windows Phone/i.test(navigator.userAgent || '') ||
+        (window.matchMedia && window.matchMedia('(max-width: 768px)').matches);
+      var ins = document.createElement('ins');
+      ins.className = isMobile ? 'eas6a97888e33' : 'eas6a97888e35';
+      ins.setAttribute('data-zoneid', isMobile ? '6047232' : '6047238');
+      ins.setAttribute('data-keywords', 'keywords');
+      ins.setAttribute('data-sub', '123450000');
+      ins.setAttribute('data-ex-av', 'name');
+      document.body.appendChild(ins);
+    })();
+  </script>
+  <ins class="eas6a97888e38" data-zoneid="6071538"></ins>
+  <script async fetchpriority="low" type="application/javascript" src="https://a.pemsrv.com/ad-provider.js"></script>
   <script>(AdProvider = window.AdProvider || []).push({"serve": {}});</script>
 </body>
 </html>
