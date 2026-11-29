@@ -1346,7 +1346,9 @@ const { execFile } = require('child_process');
 
 app.post('/api/admin/extract-video-thumbnail', requireAdmin, async (req, res) => {
   const rawVideoUrl = String((req.body && req.body.videoUrl) || '').trim();
-  const seekTime = Math.max(1, Math.round(Number(req.body && req.body.time) || 15));
+  const parsedNum = Number(req.body && req.body.time);
+  const seekTime = (!isNaN(parsedNum) && parsedNum > 0) ? Number(parsedNum.toFixed(2)) : 15;
+  const isExact = Boolean(req.body && req.body.exact);
 
   const parsedUrl = isSafeExternalHttpUrl(rawVideoUrl);
   if (!parsedUrl) {
@@ -1369,18 +1371,25 @@ app.post('/api/admin/extract-video-thumbnail', requireAdmin, async (req, res) =>
 
   const browserUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
-  const extractFrame = (targetUrl, seek, withReferer = false) => new Promise((resolve, reject) => {
-    const args = [
-      '-user_agent', browserUa
-    ];
+  // Hybrid accurate seek: jump fast via input -ss up to 6s before target, then output-seek -ss to exact millisecond
+  const extractFrame = (targetUrl, seek, { withReferer = false, accurate = true } = {}) => new Promise((resolve, reject) => {
+    const args = ['-user_agent', browserUa];
     if (withReferer) {
       args.push('-headers', `Referer: ${parsedUrl.origin}/\r\n`);
     }
+    args.push('-analyzeduration', '2000000', '-probesize', '2000000');
+
+    if (accurate) {
+      const coarse = seek > 8 ? Number((seek - 6).toFixed(2)) : 0;
+      const fine = Number((seek - coarse).toFixed(2));
+      if (coarse > 0) args.push('-ss', String(coarse));
+      args.push('-i', targetUrl);
+      if (fine > 0) args.push('-ss', String(fine));
+    } else {
+      args.push('-ss', String(seek), '-i', targetUrl);
+    }
+
     args.push(
-      '-analyzeduration', '2000000',
-      '-probesize', '2000000',
-      '-ss', String(seek),
-      '-i', targetUrl,
       '-an',
       '-sn',
       '-frames:v', '1',
@@ -1404,9 +1413,9 @@ app.post('/api/admin/extract-video-thumbnail', requireAdmin, async (req, res) =>
     let buffer = null;
     let actualTime = seekTime;
     try {
-      buffer = await extractFrame(videoUrl, seekTime, false);
+      buffer = await extractFrame(videoUrl, seekTime, { withReferer: false, accurate: true });
     } catch (e1) {
-      console.warn(`Extraction at ${seekTime}s failed:`, e1.message);
+      console.warn(`Extraction at ${seekTime}s (exact=${isExact}) failed:`, e1.message);
 
       // Detect if URL actually points to an HTML page rather than a media stream
       try {
@@ -1421,38 +1430,50 @@ app.post('/api/admin/extract-video-thumbnail', requireAdmin, async (req, res) =>
         }
       } catch (e) {}
 
-      // Fallback 1: Retry exact seekTime with Referer header (for hotlink-protected CDNs)
+      // Fallback A: Try coarse keyframe seek at same timestamp (helps streams without accurate intermediate PTS)
       try {
-        buffer = await extractFrame(videoUrl, seekTime, true);
-      } catch (eRef) {
-        // Fallback 2: Try original master URL if fastVariant failed
-        if (videoUrl !== parsedUrl.toString()) {
-          try {
-            buffer = await extractFrame(parsedUrl.toString(), seekTime, false);
-            videoUrl = parsedUrl.toString();
-          } catch (eMaster) {}
-        }
+        buffer = await extractFrame(videoUrl, seekTime, { withReferer: false, accurate: false });
+      } catch (eCoarse) {}
+
+      // Fallback B: Retry exact seekTime with Referer header
+      if (!buffer) {
+        try {
+          buffer = await extractFrame(videoUrl, seekTime, { withReferer: true, accurate: true });
+        } catch (eRef) {}
       }
 
-      // Fallback 3: Half of requested time if requested time exceeded duration
+      // Fallback C: Retry original master playlist URL at exact seekTime if fastVariant failed
+      if (!buffer && videoUrl !== parsedUrl.toString()) {
+        try {
+          buffer = await extractFrame(parsedUrl.toString(), seekTime, { withReferer: false, accurate: true });
+          videoUrl = parsedUrl.toString();
+        } catch (eMaster) {}
+      }
+
+      // CRITICAL: When caller explicitly requested an exact frame, NEVER silently swap it back to 15s / 2s auto-frame!
+      if (!buffer && isExact) {
+        return res.status(422).json({
+          error: `Could not extract exact frame at ${seekTime}s (timestamp may exceed video duration or stream rejected seek).`
+        });
+      }
+
+      // Auto-mode fallbacks (only when !isExact): try shorter timestamps
       if (!buffer && seekTime > 60) {
         try {
           actualTime = Math.round(seekTime / 2);
-          buffer = await extractFrame(videoUrl, actualTime, true);
+          buffer = await extractFrame(videoUrl, actualTime, { withReferer: true, accurate: false });
         } catch (e2) {}
       }
-      // Fallback 4: 15s (standard scene moment)
       if (!buffer && seekTime !== 15) {
         try {
           actualTime = 15;
-          buffer = await extractFrame(videoUrl, 15, true);
+          buffer = await extractFrame(videoUrl, 15, { withReferer: true, accurate: false });
         } catch (e3) {}
       }
-      // Fallback 5: 2s (early keyframe)
       if (!buffer && seekTime > 2) {
         try {
           actualTime = 2;
-          buffer = await extractFrame(videoUrl, 2, true);
+          buffer = await extractFrame(videoUrl, 2, { withReferer: true, accurate: false });
         } catch (e4) {
           throw new Error('FFmpeg extraction failed: ' + (e4.message || e1.message));
         }
@@ -1487,6 +1508,104 @@ app.post('/api/admin/extract-video-thumbnail', requireAdmin, async (req, res) =>
   } catch (err) {
     console.error('❌ Server-side thumbnail extraction error:', err.message);
     return res.status(500).json({ error: 'Extraction error: ' + err.message });
+  }
+});
+
+let multerUpload = null;
+try {
+  const multer = require('multer');
+  const tmpUploadDir = path.join(__dirname, 'uploads', '_tmp');
+  if (!fs.existsSync(tmpUploadDir)) fs.mkdirSync(tmpUploadDir, { recursive: true });
+  multerUpload = multer({
+    dest: tmpUploadDir,
+    limits: { fileSize: 550 * 1024 * 1024 }
+  });
+} catch (e) {}
+
+app.post('/api/videos/upload', requireAdmin, (req, res, next) => {
+  if (!multerUpload) return res.status(501).json({ error: 'Multipart upload middleware unavailable' });
+  multerUpload.fields([{ name: 'video', maxCount: 1 }, { name: 'thumbnail', maxCount: 1 }])(req, res, (err) => {
+    if (err) return res.status(400).json({ error: err.message || 'Upload parse failed' });
+    next();
+  });
+}, async (req, res) => {
+  const cleanupFiles = [];
+  try {
+    const videoFile = req.files && req.files.video && req.files.video[0];
+    const thumbFile = req.files && req.files.thumbnail && req.files.thumbnail[0];
+    if (videoFile) cleanupFiles.push(videoFile.path);
+    if (thumbFile) cleanupFiles.push(thumbFile.path);
+
+    if (!videoFile) return res.status(400).json({ error: 'Video file is required' });
+
+    const body = req.body || {};
+    const id = crypto.randomUUID();
+    const vExt = path.extname(videoFile.originalname || '').replace(/[^a-zA-Z0-9.]/g, '') || '.mp4';
+    const vKey = `videos/${id}${vExt}`;
+    const vBuf = fs.readFileSync(videoFile.path);
+
+    let videoUrl = `/uploads/${vKey}`;
+    if (storage && typeof storage.upload === 'function') {
+      videoUrl = await storage.upload(vKey, vBuf, videoFile.mimetype || 'video/mp4');
+    } else {
+      const destPath = path.join(__dirname, 'uploads', vKey);
+      if (!fs.existsSync(path.dirname(destPath))) fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      fs.writeFileSync(destPath, vBuf);
+    }
+
+    let thumbnailUrl = '';
+    let tKey = '';
+    if (thumbFile) {
+      const tExt = path.extname(thumbFile.originalname || '').replace(/[^a-zA-Z0-9.]/g, '') || '.jpg';
+      tKey = `thumbnails/${id}${tExt}`;
+      const tBuf = fs.readFileSync(thumbFile.path);
+      if (storage && typeof storage.upload === 'function') {
+        thumbnailUrl = await storage.upload(tKey, tBuf, thumbFile.mimetype || 'image/jpeg');
+      } else {
+        const destThumb = path.join(__dirname, 'uploads', tKey);
+        if (!fs.existsSync(path.dirname(destThumb))) fs.mkdirSync(path.dirname(destThumb), { recursive: true });
+        fs.writeFileSync(destThumb, tBuf);
+        thumbnailUrl = `/uploads/${tKey}`;
+      }
+    }
+
+    const newVideo = {
+      id,
+      title: String(body.title || 'Untitled Video').trim(),
+      genre: String(body.genre || '').trim(),
+      modelName: String(body.modelName || '').trim(),
+      tags: parseTags(body.tags),
+      description: String(body.description || '').trim(),
+      displayViews: String(body.displayViews || '').trim(),
+      videoUrl,
+      videoFilename: vKey,
+      thumbnailUrl,
+      thumbnailFile: tKey,
+      thumbnailFilename: tKey || null,
+      views: 0,
+      likes: 0,
+      published: true,
+      downloads: {
+        p480: String(body.dl480 || ''),
+        p720: String(body.dl720 || ''),
+        p1080: String(body.dl1080 || ''),
+        p4k: String(body.dl4k || '')
+      },
+      uploadedAt: new Date().toISOString()
+    };
+
+    const videos = loadVideos();
+    videos.unshift(newVideo);
+    saveVideos(videos);
+    if (newVideo.genre) ensureGenreExists(newVideo.genre);
+    triggerTelegramWebhook(newVideo);
+
+    res.json({ success: true, video: newVideo });
+  } catch (err) {
+    console.error('❌ /api/videos/upload error:', err.message);
+    res.status(500).json({ error: 'Upload failed: ' + err.message });
+  } finally {
+    cleanupFiles.forEach((p) => { try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch (e) {} });
   }
 });
 

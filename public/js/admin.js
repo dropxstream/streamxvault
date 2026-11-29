@@ -458,6 +458,10 @@ thumbFileInput.addEventListener('change', () => {
   const file = thumbFileInput.files[0];
   if (file) {
     isCustomThumbSelected = true;
+    const container = document.getElementById('auto-thumb-container');
+    if (container && videoFileInput && videoFileInput.files && videoFileInput.files[0]) {
+      container.style.display = 'block';
+    }
     const previewImg = document.getElementById('auto-thumb-preview');
     if (previewImg) previewImg.src = URL.createObjectURL(file);
     const badge = document.getElementById('auto-thumb-badge');
@@ -570,10 +574,14 @@ async function simplePresignedUpload(file, fileType, contentType, progressCallba
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve({ publicUrl: presignData.publicUrl, key: presignData.key, id: presignData.id });
       } else {
-        reject(new Error(`Upload failed with status ${xhr.status}`));
+        console.warn(`Presigned PUT returned ${xhr.status}, falling back to server upload`);
+        resolve(null);
       }
     };
-    xhr.onerror = () => reject(new Error('Network error during upload'));
+    xhr.onerror = () => {
+      console.warn('Presigned PUT blocked (likely R2 PUT CORS), falling back to server upload');
+      resolve(null);
+    };
     xhr.open('PUT', presignData.uploadUrl);
     xhr.setRequestHeader('Content-Type', contentType);
     xhr.send(file);
@@ -795,6 +803,7 @@ document.getElementById('upload-form').addEventListener('submit', async (e) => {
       document.getElementById('upload-form').reset();
       updateFileLabel('video');
       updateFileLabel('thumb');
+      resetAutoThumbUI();
       loadAdminVideos(); // Refresh list
     } catch (err) {
       showToast(err.message || 'Error linking external video', 'error');
@@ -1352,7 +1361,9 @@ function openEditModal(videoId) {
   document.getElementById('edit-dl-480').value = (video.downloads && video.downloads.p480) || ''; document.getElementById('edit-dl-720').value = (video.downloads && video.downloads.p720) || ''; document.getElementById('edit-dl-1080').value = (video.downloads && video.downloads.p1080) || ''; document.getElementById('edit-dl-4k').value = (video.downloads && video.downloads.p4k) || '';
   document.getElementById('edit-published').checked = video.published !== false;
 
-  // Manage Thumbnail Preview in Edit Modal
+  // Manage Thumbnail Preview in Edit Modal & reset request sequence guards
+  thumbReqSeq.edit++;
+  userPickedThumbState.edit = Boolean(video.thumbnailUrl);
   const previewCard = document.getElementById('edit-thumb-preview-card');
   const previewImg = document.getElementById('edit-thumb-preview-img');
   const badge = document.getElementById('edit-thumb-badge');
@@ -1367,12 +1378,18 @@ function openEditModal(videoId) {
   } else if (video.videoUrl) {
     // Missing thumbnail: display preview card and auto-fetch right away!
     if (previewCard) previewCard.style.display = 'block';
+    if (previewImg) previewImg.removeAttribute('src');
     if (badge) {
       badge.textContent = '⚠️ Missing Thumbnail';
       badge.style.background = '#f59e0b';
     }
-    // Auto-fetch in background
-    setTimeout(() => { triggerEditModalAutoThumb(15); }, 200);
+    const seqSnapshot = thumbReqSeq.edit;
+    // Auto-fetch in background (cancelled cleanly if user picks a frame meanwhile)
+    setTimeout(() => {
+      if (thumbReqSeq.edit === seqSnapshot && !userPickedThumbState.edit) {
+        triggerEditModalAutoThumb(15, false);
+      }
+    }, 200);
   } else {
     if (previewCard) previewCard.style.display = 'none';
   }
@@ -1381,6 +1398,7 @@ function openEditModal(videoId) {
 }
 
 function closeEditModal() {
+  thumbReqSeq.edit++;
   if (typeof stopLiveScrubber === 'function') stopLiveScrubber('edit');
   document.getElementById('edit-modal').classList.remove('active');
 }
@@ -2783,7 +2801,7 @@ async function extractThumbnailsFromVideo(file) {
       if (loadingEl) loadingEl.style.display = 'flex';
       const pct = Number(e.target.value) / 100;
       const dur = autoExtractedVideoElement.duration || 10;
-      const seekTime = Math.max(0.5, dur * pct);
+      const seekTime = Math.max(0.2, dur * pct);
       const snap = await captureFrameAt(autoExtractedVideoElement, seekTime);
       if (loadingEl) loadingEl.style.display = 'none';
       if (snap) {
@@ -2791,8 +2809,11 @@ async function extractThumbnailsFromVideo(file) {
           label: `${e.target.value}%`,
           pct: Number(e.target.value),
           time: seekTime,
+          isManual: true,
           ...snap
         });
+      } else {
+        showToast('Could not seek to that point. Try "Open Video Player" to scrub directly.', 'warning');
       }
     });
   }
@@ -2808,16 +2829,17 @@ function captureFrameAt(video, targetTime) {
       }
     };
 
-    const timeout = setTimeout(() => finish(null), 4000);
+    const timeout = setTimeout(() => finish(null), 12000);
 
-    const onSeeked = () => {
+    const drawCurrentFrame = () => {
       clearTimeout(timeout);
       video.removeEventListener('seeked', onSeeked);
       try {
         const vw = video.videoWidth || 1280;
         const vh = video.videoHeight || 720;
+        if (!vw || !vh) { finish(null); return; }
 
-        let w = 1280;
+        let w = Math.min(1280, vw);
         let h = Math.round((vh / vw) * w);
         if (h % 2 !== 0) h++;
 
@@ -2850,8 +2872,17 @@ function captureFrameAt(video, targetTime) {
       }
     };
 
+    const onSeeked = () => drawCurrentFrame();
+
+    const maxValid = (video.duration && isFinite(video.duration) && video.duration > 0.3) ? (video.duration - 0.1) : targetTime;
+    const clampedTarget = Math.max(0.05, Math.min(targetTime, maxValid));
+    if (Math.abs((video.currentTime || 0) - clampedTarget) < 0.05 && video.readyState >= 2) {
+      drawCurrentFrame();
+      return;
+    }
+
     video.addEventListener('seeked', onSeeked, { once: true });
-    video.currentTime = Math.min(targetTime, Math.max(0, (video.duration || targetTime) - 0.2));
+    video.currentTime = clampedTarget;
   });
 }
 
@@ -2860,19 +2891,23 @@ function selectCandidateThumbnail(cand) {
   autoExtractedThumbBlob = cand.blob;
   isCustomThumbSelected = false;
 
+  // Clear any previously picked image file so submit uses this video frame instead
+  const thumbInputEl = document.getElementById('thumb-file');
+  if (thumbInputEl && thumbInputEl.value) {
+    try { thumbInputEl.value = ''; } catch (e) {}
+  }
+
   const previewImg = document.getElementById('auto-thumb-preview');
   if (previewImg) previewImg.src = cand.url;
 
   const timeDisplay = document.getElementById('auto-thumb-time-display');
   if (timeDisplay) {
-    const mins = Math.floor(cand.time / 60);
-    const secs = Math.floor(cand.time % 60);
-    timeDisplay.textContent = `${cand.label || ''} (${mins}:${secs < 10 ? '0' : ''}${secs})`;
+    timeDisplay.textContent = `${cand.label || ''} (${formatSecondsToDisplay(cand.time)})`;
   }
 
   const badge = document.getElementById('auto-thumb-badge');
   if (badge) {
-    badge.textContent = '✨ Auto Selected';
+    badge.textContent = cand.isManual ? `✨ Exact Frame (${formatSecondsToDisplay(cand.time)})` : '✨ Auto Selected';
     badge.style.background = 'rgba(16, 185, 129, 0.95)';
   }
 
@@ -2885,7 +2920,7 @@ function selectCandidateThumbnail(cand) {
 
   const thumbLabel = document.getElementById('thumb-file-label');
   if (thumbLabel) {
-    thumbLabel.innerHTML = `✅ Auto-thumbnail ready: <strong>${cand.label || Math.round(cand.time) + 's frame'}</strong> (Leave as-is or click here to upload a custom image file)`;
+    thumbLabel.innerHTML = `✅ Frame ready: <strong>${cand.label || formatSecondsToDisplay(cand.time)}</strong> (Leave as-is or pick an image from media)`;
   }
 
   const revertBtn = document.getElementById('btn-revert-auto-thumb');
@@ -2941,13 +2976,31 @@ function resetAutoThumbUI() {
   autoExtractedThumbBlob = null;
   candidateFrames = [];
   isCustomThumbSelected = false;
+  userPickedThumbState.upload = false;
+  userPickedThumbState.ext = false;
+  hlsAutoThumbBlob = null;
+  lastHlsUrlFetched = '';
+  lastExtUrlFetched = '';
+  if (typeof stopLiveScrubber === 'function') {
+    stopLiveScrubber('file');
+    stopLiveScrubber('upload');
+    stopLiveScrubber('ext');
+  }
   const container = document.getElementById('auto-thumb-container');
   if (container) container.style.display = 'none';
+  const r2Box = document.getElementById('r2-hls-thumb-preview-box');
+  if (r2Box) r2Box.style.display = 'none';
+  const extBox = document.getElementById('ext-thumb-preview-box');
+  if (extBox) extBox.style.display = 'none';
   const previewImg = document.getElementById('auto-thumb-preview');
   if (previewImg) previewImg.src = '';
   const revertBtn = document.getElementById('btn-revert-auto-thumb');
   if (revertBtn) revertBtn.style.display = 'none';
 }
+
+// Sequence & override guards prevent stale background auto-fetches from overwriting user's exact choice
+const thumbReqSeq = { edit: 0, upload: 0, ext: 0 };
+const userPickedThumbState = { edit: false, upload: false, ext: false };
 
 function toProxiedMediaUrl(rawUrl) {
   return `/api/admin/proxy-media?url=${encodeURIComponent(rawUrl)}`;
@@ -2957,11 +3010,17 @@ function isHlsStreamUrl(url) {
   return /\.m3u8(\?|$)/i.test(String(url || '')) || String(url || '').toLowerCase().includes('.m3u8');
 }
 
-function buildProxyAwareHls(streamUrl, useProxy = false) {
+function isDirectPlayableOrStreamUrl(url) {
+  const s = String(url || '').trim();
+  return /^https?:\/\/.+/i.test(s) && (/\.(mp4|m4v|mov|webm|mkv|m3u8)(\?|$|#)/i.test(s) || s.toLowerCase().includes('.m3u8'));
+}
+
+function buildProxyAwareHls(streamUrl, useProxy = false, lightweight = false) {
   const src = useProxy ? toProxiedMediaUrl(streamUrl) : streamUrl;
   const hls = new Hls({
     enableWorker: false,
     autoStartLoad: true,
+    capLevelToPlayerSize: lightweight,
     xhrSetup: function (xhr, reqUrl) {
       if (useProxy || reqUrl.startsWith('/') || reqUrl.startsWith(window.location.origin)) {
         xhr.withCredentials = true;
@@ -2974,8 +3033,45 @@ function buildProxyAwareHls(streamUrl, useProxy = false) {
   return { hls, src };
 }
 
+// Capture exact visible frame from any active <video> element onto canvas
+function captureLivePlayerElementFrame(video) {
+  return new Promise((resolve) => {
+    if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+      resolve(null);
+      return;
+    }
+    try {
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      const w = Math.min(1280, vw);
+      let h = Math.round((vh / vw) * w);
+      if (h % 2 !== 0) h++;
+
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(video, 0, 0, w, h);
+
+      canvas.toBlob((blob) => {
+        if (!blob) { resolve(null); return; }
+        resolve({
+          blob,
+          url: URL.createObjectURL(blob),
+          time: Number((video.currentTime || 0).toFixed(2)),
+          width: w,
+          height: h
+        });
+      }, 'image/jpeg', 0.9);
+    } catch (err) {
+      console.warn('Direct video canvas capture blocked/failed:', err.message);
+      resolve(null);
+    }
+  });
+}
+
 // Extract a video frame in the browser (handles both MP4 & HLS; auto-retries via CORS proxy if blocked)
-async function captureVideoFrameInBrowserOnce(videoUrl, { seekSeconds = null, targetPct = 0.25, useProxy = false } = {}) {
+async function captureVideoFrameInBrowserOnce(videoUrl, { seekSeconds = null, targetPct = 0.25, useProxy = false, exact = false } = {}) {
   return new Promise((resolve) => {
     let finished = false;
     let hlsInstance = null;
@@ -2993,7 +3089,7 @@ async function captureVideoFrameInBrowserOnce(videoUrl, { seekSeconds = null, ta
       resolve(res);
     };
 
-    const timeout = setTimeout(() => cleanup(null), 15000);
+    const timeout = setTimeout(() => cleanup(null), 18000);
 
     // Crucial: Only set crossOrigin='anonymous' on third-party direct URLs.
     // When using same-origin /api/admin/proxy-media, omitting crossOrigin preserves HttpOnly session cookies
@@ -3025,8 +3121,8 @@ async function captureVideoFrameInBrowserOnce(videoUrl, { seekSeconds = null, ta
         canvas.toBlob((blob) => {
           if (!blob) { cleanup(null); return; }
           const url = URL.createObjectURL(blob);
-          cleanup({ blob, url, width: w, height: h, time: Math.round(video.currentTime || seekSeconds || 15), duration: video.duration });
-        }, 'image/jpeg', 0.88);
+          cleanup({ blob, url, width: w, height: h, time: Number((video.currentTime || seekSeconds || 15).toFixed(2)), duration: video.duration });
+        }, 'image/jpeg', 0.9);
       } catch (err) {
         console.warn(`Browser frame capture (${useProxy ? 'proxied' : 'direct'}) blocked:`, err.message);
         cleanup(null);
@@ -3034,21 +3130,27 @@ async function captureVideoFrameInBrowserOnce(videoUrl, { seekSeconds = null, ta
     };
 
     const startSeeking = () => {
-      const dur = (video.duration && isFinite(video.duration) && video.duration > 0) ? video.duration : 60;
-      const target = (seekSeconds && seekSeconds > 0)
-        ? Math.min(seekSeconds, Math.max(1, dur - 1))
-        : Math.max(1, dur * targetPct);
+      const hasFiniteDur = video.duration && isFinite(video.duration) && video.duration > 1;
+      const target = (seekSeconds !== null && seekSeconds > 0)
+        ? (hasFiniteDur ? Math.min(seekSeconds, Math.max(0.2, video.duration - 0.2)) : seekSeconds)
+        : Math.max(1, (hasFiniteDur ? video.duration : 60) * targetPct);
+
+      if (exact && hasFiniteDur && seekSeconds > video.duration + 1) {
+        console.warn(`Requested exact timestamp ${seekSeconds}s exceeds video duration ${video.duration}s`);
+        cleanup(null);
+        return;
+      }
       video.addEventListener('seeked', onSeeked, { once: true });
       video.currentTime = target;
     };
 
     if (typeof Hls !== 'undefined' && Hls.isSupported() && isHlsStreamUrl(videoUrl)) {
-      const built = buildProxyAwareHls(videoUrl, useProxy);
+      const built = buildProxyAwareHls(videoUrl, useProxy, true);
       hlsInstance = built.hls;
       hlsInstance.loadSource(built.src);
       hlsInstance.attachMedia(video);
       hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => {
-        video.play().then(() => setTimeout(startSeeking, 350)).catch(() => startSeeking());
+        video.play().then(() => setTimeout(startSeeking, 400)).catch(() => startSeeking());
       });
       hlsInstance.on(Hls.Events.ERROR, (event, data) => {
         if (data && data.fatal) {
@@ -3065,17 +3167,15 @@ async function captureVideoFrameInBrowserOnce(videoUrl, { seekSeconds = null, ta
 }
 
 async function extractFrameInBrowserWithProxyFallback(videoUrl, options = {}) {
-  // Attempt 1: Direct browser access (fast when remote CDN allows CORS)
   const direct = await captureVideoFrameInBrowserOnce(videoUrl, { ...options, useProxy: false });
   if (direct && direct.blob) return direct;
 
-  // Attempt 2: Stream through server CORS proxy (/api/admin/proxy-media)
   console.log('Direct browser extraction blocked/unavailable, retrying via CORS proxy...');
   return await captureVideoFrameInBrowserOnce(videoUrl, { ...options, useProxy: true });
 }
 
 // Unified server-first + proxied-browser fallback thumbnail extractor
-async function extractThumbnailWithFallback(videoUrl, seekSeconds = 15, { preserveEditOn401 = false, onStage = null } = {}) {
+async function extractThumbnailWithFallback(videoUrl, seekSeconds = 15, { preserveEditOn401 = false, exact = false, onStage = null } = {}) {
   const cleanUrl = String(videoUrl || '').trim();
   const seconds = parseTimeToSeconds(seekSeconds);
 
@@ -3085,7 +3185,7 @@ async function extractThumbnailWithFallback(videoUrl, seekSeconds = 15, { preser
     const serverRes = await fetch('/api/admin/extract-video-thumbnail', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      body: JSON.stringify({ videoUrl: cleanUrl, time: seconds })
+      body: JSON.stringify({ videoUrl: cleanUrl, time: seconds, exact })
     });
 
     if (serverRes.status === 401) {
@@ -3101,7 +3201,6 @@ async function extractThumbnailWithFallback(videoUrl, seekSeconds = 15, { preser
     }
 
     serverErrorMsg = data.error || `Server error (${serverRes.status})`;
-    // Do not attempt video fallback if URL is literally an HTML webpage
     if (serverRes.status === 400 && /webpage|html|valid/i.test(serverErrorMsg)) {
       throw new Error(serverErrorMsg);
     }
@@ -3114,16 +3213,188 @@ async function extractThumbnailWithFallback(videoUrl, seekSeconds = 15, { preser
   if (typeof onStage === 'function') onStage('proxy-fallback');
   console.warn('Server extraction fallback reason:', serverErrorMsg);
 
-  const frame = await extractFrameInBrowserWithProxyFallback(cleanUrl, { seekSeconds: seconds });
+  const frame = await extractFrameInBrowserWithProxyFallback(cleanUrl, { seekSeconds: seconds, exact });
   if (!frame || !frame.blob) {
-    throw new Error(serverErrorMsg || 'Could not load video frame via server or proxy');
+    throw new Error(serverErrorMsg || 'Could not load exact video frame via server or proxy');
   }
 
   const uploaded = await uploadThumbnailBlob(frame.blob);
   return { thumbnailUrl: uploaded.publicUrl, time: frame.time || seconds, source: 'browser-proxy' };
 }
 
+// Handle picking any image directly from user's device / media gallery across Edit, Upload, and External modes
+async function handleStudioMediaImagePick(inputEl, mode) {
+  const file = inputEl && inputEl.files && inputEl.files[0];
+  if (!file) return;
+
+  const badgeMap = {
+    edit: document.getElementById('edit-thumb-badge'),
+    upload: document.getElementById('r2-hls-thumb-badge'),
+    ext: document.getElementById('ext-thumb-badge')
+  };
+  const imgMap = {
+    edit: document.getElementById('edit-thumb-preview-img'),
+    upload: document.getElementById('r2-hls-thumb-img'),
+    ext: document.getElementById('ext-thumb-preview-img')
+  };
+  const boxMap = {
+    edit: document.getElementById('edit-thumb-preview-card'),
+    upload: document.getElementById('r2-hls-thumb-preview-box'),
+    ext: document.getElementById('ext-thumb-preview-box')
+  };
+  const loadingMap = {
+    edit: document.getElementById('edit-thumb-loading'),
+    upload: document.getElementById('r2-hls-thumb-loading'),
+    ext: document.getElementById('ext-thumb-loading')
+  };
+  const urlInputMap = {
+    edit: document.getElementById('edit-thumb-url'),
+    upload: document.getElementById('r2-thumb-url'),
+    ext: document.getElementById('ext-thumb-url')
+  };
+
+  if (mode in thumbReqSeq) {
+    thumbReqSeq[mode]++;
+    userPickedThumbState[mode] = true;
+  }
+  const reqId = thumbReqSeq[mode];
+
+  if (boxMap[mode]) boxMap[mode].style.display = 'block';
+  if (loadingMap[mode]) loadingMap[mode].style.display = 'flex';
+  if (imgMap[mode]) imgMap[mode].src = URL.createObjectURL(file);
+  if (badgeMap[mode]) {
+    badgeMap[mode].textContent = '⏳ Uploading image...';
+    badgeMap[mode].style.background = '#64748b';
+  }
+  if (mode === 'upload') {
+    renderUploadHlsCandidates(document.getElementById('r2-hls-thumb-candidates'));
+    hlsAutoThumbBlob = true;
+  }
+
+  try {
+    const uploaded = await uploadThumbnailBlob(file);
+    if (thumbReqSeq[mode] !== reqId) return;
+    if (urlInputMap[mode]) urlInputMap[mode].value = uploaded.publicUrl;
+    if (imgMap[mode]) imgMap[mode].src = uploaded.publicUrl;
+    if (badgeMap[mode]) {
+      badgeMap[mode].textContent = '📁 Picked from Media';
+      badgeMap[mode].style.background = '#0284c7';
+    }
+    if (mode === 'upload') {
+      const timeEl = document.getElementById('r2-hls-thumb-time');
+      if (timeEl) timeEl.textContent = 'Custom Media Image';
+    } else if (mode === 'ext') {
+      const timeEl = document.getElementById('ext-thumb-time-label');
+      if (timeEl) timeEl.textContent = 'Custom Media Image';
+    }
+    showToast('Media image uploaded to Cloudflare R2! 🖼️', 'success');
+  } catch (err) {
+    if (badgeMap[mode]) {
+      badgeMap[mode].textContent = '⚠️ Upload failed';
+      badgeMap[mode].style.background = '#ef4444';
+    }
+    showToast('Failed to upload selected image: ' + err.message, 'error');
+  } finally {
+    if (loadingMap[mode]) loadingMap[mode].style.display = 'none';
+    try { inputEl.value = ''; } catch (e) {}
+  }
+}
+
+function markManualUploadThumb() {
+  thumbReqSeq.upload++;
+  userPickedThumbState.upload = true;
+  hlsAutoThumbBlob = true;
+}
+
+// ==================== External URL MP4 / Stream Auto-Thumbnail Studio ====================
+let extDebounceTimer = null;
+let lastExtUrlFetched = '';
+
+function onExtInputDebounced(val) {
+  clearTimeout(extDebounceTimer);
+  const cleanVal = String(val || '').trim();
+  if (!cleanVal || cleanVal === lastExtUrlFetched) return;
+  if (!/^https?:\/\/.+/i.test(cleanVal)) return;
+  userPickedThumbState.ext = false;
+  extDebounceTimer = setTimeout(() => {
+    triggerExternalAutoThumb(15, false);
+  }, 650);
+}
+
+function onExtThumbUrlChanged() {
+  const val = (document.getElementById('ext-thumb-url')?.value || '').trim();
+  const box = document.getElementById('ext-thumb-preview-box');
+  const img = document.getElementById('ext-thumb-preview-img');
+  const badge = document.getElementById('ext-thumb-badge');
+  thumbReqSeq.ext++;
+  userPickedThumbState.ext = Boolean(val);
+  if (val) {
+    if (box) box.style.display = 'block';
+    if (img) img.src = val;
+    if (badge) { badge.textContent = 'Custom URL'; badge.style.background = '#0284c7'; }
+  }
+}
+
+async function triggerExternalAutoThumb(seekTime = 15, exact = true) {
+  const cleanUrl = (document.getElementById('ext-video-url')?.value || '').trim();
+  if (!cleanUrl) {
+    showToast('Please enter a video URL first', 'error');
+    return;
+  }
+
+  lastExtUrlFetched = cleanUrl;
+  if (exact) userPickedThumbState.ext = true;
+  const reqId = ++thumbReqSeq.ext;
+
+  const box = document.getElementById('ext-thumb-preview-box');
+  const img = document.getElementById('ext-thumb-preview-img');
+  const loading = document.getElementById('ext-thumb-loading');
+  const badge = document.getElementById('ext-thumb-badge');
+  const timeEl = document.getElementById('ext-thumb-time-label');
+  const thumbInput = document.getElementById('ext-thumb-url');
+
+  const seconds = parseTimeToSeconds(seekTime);
+  const displayLabel = formatSecondsToDisplay(seconds);
+
+  if (box) box.style.display = 'block';
+  if (loading) loading.style.display = 'flex';
+  if (badge) { badge.textContent = `⏳ Fetching ${displayLabel}...`; badge.style.background = '#64748b'; }
+  showToast(`Fetching frame at ${displayLabel} (${seconds}s)... ⏳`, 'info');
+
+  try {
+    const result = await extractThumbnailWithFallback(cleanUrl, seconds, {
+      exact,
+      onStage: () => {
+        if (thumbReqSeq.ext === reqId && badge) {
+          badge.textContent = '🔄 Trying CORS Proxy...';
+          badge.style.background = '#0284c7';
+        }
+      }
+    });
+    if (thumbReqSeq.ext !== reqId) return;
+    if (img) img.src = result.thumbnailUrl;
+    if (thumbInput) thumbInput.value = result.thumbnailUrl;
+    const actualDisplay = formatSecondsToDisplay(result.time || seconds);
+    if (badge) {
+      badge.textContent = exact ? `✨ Exact Frame (${actualDisplay})` : `✨ Auto Frame (${actualDisplay})`;
+      badge.style.background = 'rgba(16, 185, 129, 0.95)';
+    }
+    if (timeEl) timeEl.textContent = `Moment Captured (${actualDisplay})`;
+    showToast(`Thumbnail captured at ${actualDisplay} and saved to R2! 🎬`, 'success');
+  } catch (err) {
+    if (thumbReqSeq.ext !== reqId || (err && err.isAuthError)) return;
+    console.warn('triggerExternalAutoThumb error:', err);
+    if (badge) { badge.textContent = '⚠️ Extraction error'; badge.style.background = '#ef4444'; }
+    showToast('Could not auto-extract frame: ' + (err.message || 'Check MP4/stream URL'), 'warning');
+  } finally {
+    if (thumbReqSeq.ext === reqId && loading) loading.style.display = 'none';
+  }
+}
+
 async function fetchThumbFromExternalUrl(videoInputId, thumbInputId) {
+  if (videoInputId === 'ext-video-url') {
+    return triggerExternalAutoThumb(15, false);
+  }
   const videoUrlInput = document.getElementById(videoInputId);
   const thumbUrlInput = document.getElementById(thumbInputId);
   const videoUrl = (videoUrlInput ? videoUrlInput.value : '').trim();
@@ -3148,7 +3419,7 @@ window.confirmDisable2FA = confirmDisable2FA;
 window.triggerCustomThumbUpload = triggerCustomThumbUpload;
 window.revertToAutoThumb = revertToAutoThumb;
 
-// ==================== HLS Stream Auto-Thumbnail Extraction ====================
+// ==================== HLS / R2 Video Stream Auto-Thumbnail Extraction ====================
 let hlsAutoThumbBlob = null;
 let lastHlsUrlFetched = '';
 let hlsDebounceTimer = null;
@@ -3178,7 +3449,7 @@ function renderUploadHlsCandidates(candidatesBox) {
       btn.style.fontWeight = '600';
     }
     btn.textContent = m.label;
-    btn.onclick = () => triggerUploadAutoThumb(m.time);
+    btn.onclick = () => triggerUploadAutoThumb(m.time, true);
     candidatesBox.appendChild(btn);
   });
 }
@@ -3186,20 +3457,26 @@ function renderUploadHlsCandidates(candidatesBox) {
 function onHlsInputDebounced(val) {
   clearTimeout(hlsDebounceTimer);
   const cleanVal = String(val || '').trim();
-  if (!cleanVal || !cleanVal.includes('.m3u8') || cleanVal === lastHlsUrlFetched) return;
+  if (!cleanVal || !isDirectPlayableOrStreamUrl(cleanVal)) return;
+  if (cleanVal === lastHlsUrlFetched) return;
+  userPickedThumbState.upload = false;
+  hlsAutoThumbBlob = null;
   hlsDebounceTimer = setTimeout(() => {
-    triggerHlsThumbnailFetch(cleanVal);
+    triggerHlsThumbnailFetch(cleanVal, false);
   }, 600);
 }
 
 async function triggerHlsThumbnailFetch(hlsUrl, force = false) {
   const cleanUrl = String(hlsUrl || '').trim();
   if (!cleanUrl) {
-    showToast('Please enter an HLS .m3u8 URL first', 'error');
+    showToast('Please enter a video URL (.m3u8 or .mp4) first', 'error');
     return;
   }
-  if (!force && cleanUrl === lastHlsUrlFetched && hlsAutoThumbBlob) return;
+  if (!force && (cleanUrl === lastHlsUrlFetched && (hlsAutoThumbBlob || userPickedThumbState.upload))) return;
+  if (force) userPickedThumbState.upload = false;
+
   lastHlsUrlFetched = cleanUrl;
+  const reqId = ++thumbReqSeq.upload;
 
   const box = document.getElementById('r2-hls-thumb-preview-box');
   const img = document.getElementById('r2-hls-thumb-img');
@@ -3211,17 +3488,20 @@ async function triggerHlsThumbnailFetch(hlsUrl, force = false) {
 
   if (box) box.style.display = 'block';
   if (loading) loading.style.display = 'flex';
-  if (badge) { badge.textContent = '⏳ Fetching HLS...'; badge.style.background = '#64748b'; }
+  if (badge) { badge.textContent = '⏳ Fetching Frame...'; badge.style.background = '#64748b'; }
   renderUploadHlsCandidates(candidatesBox);
 
-  showToast('Fetching best thumbnail from HLS stream... ⏳', 'info');
+  showToast('Fetching thumbnail from video stream... ⏳', 'info');
 
   try {
     const result = await extractThumbnailWithFallback(cleanUrl, 15, {
+      exact: false,
       onStage: () => {
-        if (badge) { badge.textContent = '🔄 Trying CORS Proxy...'; badge.style.background = '#0284c7'; }
+        if (thumbReqSeq.upload === reqId && badge) { badge.textContent = '🔄 Trying CORS Proxy...'; badge.style.background = '#0284c7'; }
       }
     });
+
+    if (thumbReqSeq.upload !== reqId || (!force && userPickedThumbState.upload)) return;
 
     hlsAutoThumbBlob = true;
     if (img) img.src = result.thumbnailUrl;
@@ -3229,20 +3509,20 @@ async function triggerHlsThumbnailFetch(hlsUrl, force = false) {
     const actualDisplay = formatSecondsToDisplay(result.time || 15);
     if (badge) { badge.textContent = `✨ Best Frame (${actualDisplay})`; badge.style.background = 'rgba(16, 185, 129, 0.95)'; }
     if (timeEl) timeEl.textContent = `Moment Captured (${actualDisplay})`;
-    showToast('HLS thumbnail automatically captured and saved to R2! 🎬', 'success');
+    showToast('Thumbnail automatically captured and saved to R2! 🎬', 'success');
   } catch (err) {
-    if (err && err.isAuthError) return;
+    if (thumbReqSeq.upload !== reqId || (err && err.isAuthError)) return;
     console.warn('HLS auto-fetch failed:', err);
     if (badge) { badge.textContent = '⚠️ Extraction failed'; badge.style.background = '#ef4444'; }
-    showToast('Could not auto-extract HLS thumbnail: ' + (err.message || 'Check stream URL'), 'warning');
+    showToast('Could not auto-extract thumbnail: ' + (err.message || 'Check stream URL'), 'warning');
   } finally {
-    if (loading) loading.style.display = 'none';
+    if (thumbReqSeq.upload === reqId && loading) loading.style.display = 'none';
   }
 }
 
 async function autoExtractAndUploadHlsThumbnail(hlsUrl) {
   try {
-    const res = await extractThumbnailWithFallback(hlsUrl, 15);
+    const res = await extractThumbnailWithFallback(hlsUrl, 15, { exact: false });
     return res && res.thumbnailUrl ? res.thumbnailUrl : null;
   } catch (err) {
     console.warn('autoExtractAndUploadHlsThumbnail error:', err);
@@ -3261,14 +3541,14 @@ window.autoExtractAndUploadHlsThumbnail = autoExtractAndUploadHlsThumbnail;
 
 // ==================== Time Parsing & Display Helpers ====================
 function parseTimeToSeconds(input) {
-  if (typeof input === 'number') return Math.max(1, Math.round(input));
+  if (typeof input === 'number') return Math.max(0.1, Number(input.toFixed(2)));
   const s = String(input || '').trim().toLowerCase();
   if (!s) return 15;
 
   if (s.includes(':')) {
     const parts = s.split(':').map(p => parseFloat(p) || 0);
-    if (parts.length === 2) return Math.max(1, Math.round(parts[0] * 60 + parts[1]));
-    if (parts.length === 3) return Math.max(1, Math.round(parts[0] * 3600 + parts[1] * 60 + parts[2]));
+    if (parts.length === 2) return Math.max(0.1, Number((parts[0] * 60 + parts[1]).toFixed(2)));
+    if (parts.length === 3) return Math.max(0.1, Number((parts[0] * 3600 + parts[1] * 60 + parts[2]).toFixed(2)));
   }
 
   let total = 0;
@@ -3280,10 +3560,10 @@ function parseTimeToSeconds(input) {
   const sMatch = s.match(/(\d+(?:\.\d+)?)\s*s/);
   if (sMatch) { total += parseFloat(sMatch[1]); matched = true; }
 
-  if (matched) return Math.max(1, Math.round(total));
+  if (matched) return Math.max(0.1, Number(total.toFixed(2)));
 
   const num = parseFloat(s);
-  return !isNaN(num) && num > 0 ? Math.round(num) : 15;
+  return !isNaN(num) && num > 0 ? Number(num.toFixed(2)) : 15;
 }
 
 function formatSecondsToDisplay(sec) {
@@ -3299,7 +3579,14 @@ function formatSecondsToDisplay(sec) {
 }
 
 // ==================== Interactive Live Video Scrubber ====================
-let activeScrubberHls = { edit: null, upload: null };
+let activeScrubberHls = { edit: null, upload: null, ext: null, file: null };
+
+function getScrubberIds(mode) {
+  if (mode === 'edit') return { boxId: 'edit-scrubber-box', videoId: 'edit-scrubber-video', urlInputId: 'edit-video-url', labelId: 'edit-scrubber-time-label' };
+  if (mode === 'ext') return { boxId: 'ext-scrubber-box', videoId: 'ext-scrubber-video', urlInputId: 'ext-video-url', labelId: 'ext-scrubber-time-label' };
+  if (mode === 'file') return { boxId: 'file-scrubber-box', videoId: 'file-scrubber-video', urlInputId: null, labelId: 'file-scrubber-time-label' };
+  return { boxId: 'upload-scrubber-box', videoId: 'upload-scrubber-video', urlInputId: 'r2-video-url', labelId: 'upload-scrubber-time-label' };
+}
 
 function attachScrubberSource(mode, video, url, useProxy) {
   if (activeScrubberHls[mode]) {
@@ -3307,8 +3594,18 @@ function attachScrubberSource(mode, video, url, useProxy) {
     activeScrubberHls[mode] = null;
   }
 
-  if (typeof Hls !== 'undefined' && Hls.isSupported() && isHlsStreamUrl(url)) {
-    const built = buildProxyAwareHls(url, useProxy);
+  // Enable crossOrigin='anonymous' for CORS-capable third-party hosts so canvas captures pixel-exact frames;
+  // omit crossOrigin for local blob/same-origin proxy-media URLs so cookies work and canvas remains untainted.
+  const isLocalOrProxy = useProxy || url.startsWith('blob:') || url.startsWith('/') || url.startsWith(window.location.origin);
+  if (isLocalOrProxy) {
+    video.removeAttribute('crossorigin');
+    video.crossOrigin = null;
+  } else {
+    video.crossOrigin = 'anonymous';
+  }
+
+  if (mode !== 'file' && typeof Hls !== 'undefined' && Hls.isSupported() && isHlsStreamUrl(url)) {
+    const built = buildProxyAwareHls(url, useProxy, true);
     activeScrubberHls[mode] = built.hls;
     built.hls.on(Hls.Events.ERROR, (event, data) => {
       if (data && data.fatal && !useProxy) {
@@ -3320,25 +3617,23 @@ function attachScrubberSource(mode, video, url, useProxy) {
     built.hls.attachMedia(video);
   } else {
     video.onerror = () => {
-      if (!useProxy) {
+      if (mode !== 'file' && !useProxy) {
         console.warn('Scrubber direct video load blocked/failed, switching to CORS proxy...');
         video.onerror = null;
         attachScrubberSource(mode, video, url, true);
       }
     };
-    video.src = useProxy ? toProxiedMediaUrl(url) : url;
+    video.src = (mode !== 'file' && useProxy) ? toProxiedMediaUrl(url) : url;
   }
 }
 
 function toggleLiveScrubber(mode = 'edit') {
-  const boxId = mode === 'edit' ? 'edit-scrubber-box' : 'upload-scrubber-box';
-  const videoId = mode === 'edit' ? 'edit-scrubber-video' : 'upload-scrubber-video';
-  const urlInputId = mode === 'edit' ? 'edit-video-url' : 'r2-video-url';
-  const labelId = mode === 'edit' ? 'edit-scrubber-time-label' : 'upload-scrubber-time-label';
-
+  const { boxId, videoId, urlInputId, labelId } = getScrubberIds(mode);
   const box = document.getElementById(boxId);
   const video = document.getElementById(videoId);
-  const url = (document.getElementById(urlInputId)?.value || '').trim();
+  const url = mode === 'file'
+    ? (autoExtractedThumbUrl || '')
+    : (document.getElementById(urlInputId)?.value || '').trim();
 
   if (!box || !video) return;
 
@@ -3348,27 +3643,34 @@ function toggleLiveScrubber(mode = 'edit') {
   }
 
   if (!url) {
-    showToast('Please enter or verify the Video URL first', 'error');
+    showToast(mode === 'file' ? 'Please select a video file first' : 'Please enter or verify the Video URL first', 'error');
     return;
   }
 
   box.style.display = 'block';
   attachScrubberSource(mode, video, url, false);
 
-  video.ontimeupdate = () => {
+  const updateTimeLabel = () => {
     const label = document.getElementById(labelId);
     if (label) {
-      label.textContent = formatSecondsToDisplay(video.currentTime) + ` (${Math.round(video.currentTime)}s)`;
+      const t = video.currentTime || 0;
+      label.textContent = `${formatSecondsToDisplay(t)} (${t.toFixed(1)}s)`;
     }
   };
+  video.ontimeupdate = updateTimeLabel;
+  video.onseeking = updateTimeLabel;
+  video.onseeked = updateTimeLabel;
 }
 
 function stopLiveScrubber(mode = 'edit') {
-  const videoId = mode === 'edit' ? 'edit-scrubber-video' : 'upload-scrubber-video';
+  const { boxId, videoId } = getScrubberIds(mode);
   const video = document.getElementById(videoId);
   if (video) {
     try {
       video.onerror = null;
+      video.ontimeupdate = null;
+      video.onseeking = null;
+      video.onseeked = null;
       video.pause();
       video.removeAttribute('src');
       video.load();
@@ -3378,47 +3680,174 @@ function stopLiveScrubber(mode = 'edit') {
     try { activeScrubberHls[mode].destroy(); } catch (e) {}
     activeScrubberHls[mode] = null;
   }
-  const box = document.getElementById(mode === 'edit' ? 'edit-scrubber-box' : 'upload-scrubber-box');
+  const box = document.getElementById(boxId);
   if (box) box.style.display = 'none';
 }
 
-function captureFromScrubber(mode = 'edit') {
-  const videoId = mode === 'edit' ? 'edit-scrubber-video' : 'upload-scrubber-video';
+async function captureFromScrubber(mode = 'edit') {
+  const { videoId } = getScrubberIds(mode);
   const video = document.getElementById(videoId);
-  if (!video || isNaN(video.currentTime) || video.currentTime <= 0) {
-    showToast('Please play or seek to your desired video moment first', 'warning');
+  if (!video || video.readyState < 2 || isNaN(video.currentTime)) {
+    showToast('Please wait for the video player to load a frame first', 'warning');
     return;
   }
-  const seekSec = Math.max(1, Math.round(video.currentTime));
-  if (mode === 'edit') {
-    triggerEditModalAutoThumb(seekSec);
-  } else {
-    triggerUploadAutoThumb(seekSec);
+
+  try { video.pause(); } catch (e) {}
+  const exactSec = Math.max(0.1, Number((video.currentTime || 0).toFixed(2)));
+  const displayLabel = `${formatSecondsToDisplay(exactSec)} (${exactSec.toFixed(1)}s)`;
+
+  // Local file upload mode: capture directly into autoExtractedThumbBlob (zero roundtrip!)
+  if (mode === 'file') {
+    const snap = await captureLivePlayerElementFrame(video);
+    if (snap && snap.blob) {
+      selectCandidateThumbnail({
+        label: `Exact ${formatSecondsToDisplay(exactSec)}`,
+        time: exactSec,
+        isManual: true,
+        ...snap
+      });
+      showToast(`Captured exact frame at ${displayLabel}! 🎬`, 'success');
+    } else {
+      showToast('Could not read video frame. Ensure video finished loading.', 'error');
+    }
+    return;
   }
+
+  // Determine mode UI elements for Edit / Upload (R2 HLS/MP4) / External MP4
+  const uiMap = {
+    edit: {
+      thumbInput: document.getElementById('edit-thumb-url'),
+      img: document.getElementById('edit-thumb-preview-img'),
+      box: document.getElementById('edit-thumb-preview-card'),
+      loading: document.getElementById('edit-thumb-loading'),
+      badge: document.getElementById('edit-thumb-badge'),
+      timeEl: null,
+      videoUrl: (document.getElementById('edit-video-url')?.value || '').trim()
+    },
+    upload: {
+      thumbInput: document.getElementById('r2-thumb-url'),
+      img: document.getElementById('r2-hls-thumb-img'),
+      box: document.getElementById('r2-hls-thumb-preview-box'),
+      loading: document.getElementById('r2-hls-thumb-loading'),
+      badge: document.getElementById('r2-hls-thumb-badge'),
+      timeEl: document.getElementById('r2-hls-thumb-time'),
+      videoUrl: (document.getElementById('r2-video-url')?.value || '').trim()
+    },
+    ext: {
+      thumbInput: document.getElementById('ext-thumb-url'),
+      img: document.getElementById('ext-thumb-preview-img'),
+      box: document.getElementById('ext-thumb-preview-box'),
+      loading: document.getElementById('ext-thumb-loading'),
+      badge: document.getElementById('ext-thumb-badge'),
+      timeEl: document.getElementById('ext-thumb-time-label'),
+      videoUrl: (document.getElementById('ext-video-url')?.value || '').trim()
+    }
+  };
+
+  const ui = uiMap[mode];
+  if (!ui) return;
+
+  userPickedThumbState[mode] = true;
+  if (mode === 'upload') hlsAutoThumbBlob = true;
+  const reqId = ++thumbReqSeq[mode];
+
+  if (ui.box) ui.box.style.display = 'block';
+  if (ui.loading) ui.loading.style.display = 'flex';
+  if (ui.badge) { ui.badge.textContent = `⏳ Saving Exact Frame...`; ui.badge.style.background = '#64748b'; }
+
+  // Step A: Grab pixel-exact frame directly from the <video> player on screen!
+  const canvasSnap = await captureLivePlayerElementFrame(video);
+  if (thumbReqSeq[mode] !== reqId) return;
+
+  if (canvasSnap && canvasSnap.blob) {
+    if (ui.img) ui.img.src = canvasSnap.url;
+    try {
+      const uploaded = await uploadThumbnailBlob(canvasSnap.blob);
+      if (thumbReqSeq[mode] !== reqId) return;
+      if (ui.thumbInput) ui.thumbInput.value = uploaded.publicUrl;
+      if (ui.img) ui.img.src = uploaded.publicUrl;
+      if (ui.badge) {
+        ui.badge.textContent = `✨ Exact Frame (${displayLabel})`;
+        ui.badge.style.background = 'rgba(16, 185, 129, 0.95)';
+      }
+      if (ui.timeEl) ui.timeEl.textContent = `Exact Frame (${displayLabel})`;
+      showToast(`Captured exact frame at ${displayLabel} & saved to Cloudflare R2! 📸`, 'success');
+      if (ui.loading) ui.loading.style.display = 'none';
+      return;
+    } catch (uploadErr) {
+      if (thumbReqSeq[mode] !== reqId) return;
+      console.warn('Player canvas upload failed, falling back to strict server seek:', uploadErr);
+    }
+  }
+
+  if (ui.loading) ui.loading.style.display = 'none';
+
+  // Step B: Fallback to strict server exact-timestamp FFmpeg extraction (never falls back to 15s auto-frame!)
+  if (mode === 'edit') return triggerEditModalAutoThumb(exactSec, true);
+  if (mode === 'ext') return triggerExternalAutoThumb(exactSec, true);
+  return triggerUploadAutoThumb(exactSec, true);
 }
 
-function triggerCustomTimeCapture(mode = 'edit') {
-  const inputId = mode === 'edit' ? 'edit-custom-time-input' : 'upload-custom-time-input';
-  const raw = (document.getElementById(inputId)?.value || '').trim();
+async function triggerCustomTimeCapture(mode = 'edit') {
+  const inputMap = {
+    edit: 'edit-custom-time-input',
+    upload: 'upload-custom-time-input',
+    ext: 'ext-custom-time-input',
+    file: 'file-custom-time-input'
+  };
+  const raw = (document.getElementById(inputMap[mode])?.value || '').trim();
   if (!raw) {
     showToast('Please enter a time (e.g. 05:30, 12m, or 350s)', 'warning');
     return;
   }
   const sec = parseTimeToSeconds(raw);
-  if (mode === 'edit') {
-    triggerEditModalAutoThumb(sec);
-  } else {
-    triggerUploadAutoThumb(sec);
-  }
-}
 
-// Upload Tab HLS auto-thumbnail extraction at specific moment
-async function triggerUploadAutoThumb(seekTime = 15) {
-  const cleanUrl = (document.getElementById('r2-video-url')?.value || '').trim();
-  if (!cleanUrl) {
-    showToast('Please enter an HLS video URL first', 'error');
+  if (mode === 'file') {
+    if (!autoExtractedVideoElement) {
+      showToast('Please choose a video file first', 'error');
+      return;
+    }
+    const dur = autoExtractedVideoElement.duration;
+    if (dur && isFinite(dur) && sec > dur) {
+      showToast(`Timestamp ${formatSecondsToDisplay(sec)} exceeds video length (${formatSecondsToDisplay(dur)})`, 'warning');
+      return;
+    }
+    const loadingEl = document.getElementById('auto-thumb-loading');
+    if (loadingEl) loadingEl.style.display = 'flex';
+    const snap = await captureFrameAt(autoExtractedVideoElement, sec);
+    if (loadingEl) loadingEl.style.display = 'none';
+    if (snap) {
+      selectCandidateThumbnail({
+        label: `Exact ${formatSecondsToDisplay(sec)}`,
+        time: sec,
+        isManual: true,
+        ...snap
+      });
+      showToast(`Captured exact frame at ${formatSecondsToDisplay(sec)}! 🎬`, 'success');
+    } else {
+      showToast('Could not extract frame at that timestamp. Try opening the video player instead.', 'warning');
+    }
     return;
   }
+
+  if (mode === 'edit') return triggerEditModalAutoThumb(sec, true);
+  if (mode === 'ext') return triggerExternalAutoThumb(sec, true);
+  return triggerUploadAutoThumb(sec, true);
+}
+
+// Upload Tab R2 HLS / MP4 auto-thumbnail extraction at specific moment
+async function triggerUploadAutoThumb(seekTime = 15, exact = true) {
+  const cleanUrl = (document.getElementById('r2-video-url')?.value || '').trim();
+  if (!cleanUrl) {
+    showToast('Please enter a video URL first', 'error');
+    return;
+  }
+  lastHlsUrlFetched = cleanUrl;
+  hlsAutoThumbBlob = true;
+  if (exact) userPickedThumbState.upload = true;
+  const reqId = ++thumbReqSeq.upload;
+
+  const box = document.getElementById('r2-hls-thumb-preview-box');
   const img = document.getElementById('r2-hls-thumb-img');
   const loading = document.getElementById('r2-hls-thumb-loading');
   const badge = document.getElementById('r2-hls-thumb-badge');
@@ -3428,36 +3857,39 @@ async function triggerUploadAutoThumb(seekTime = 15) {
   const seconds = parseTimeToSeconds(seekTime);
   const displayLabel = formatSecondsToDisplay(seconds);
 
+  if (box) box.style.display = 'block';
   if (loading) loading.style.display = 'flex';
   if (badge) { badge.textContent = `⏳ Fetching ${displayLabel}...`; badge.style.background = '#64748b'; }
-  showToast(`Auto-fetching thumbnail at ${displayLabel} (${seconds}s)... ⏳`, 'info');
+  showToast(`Fetching frame at ${displayLabel} (${seconds}s)... ⏳`, 'info');
 
   try {
     const result = await extractThumbnailWithFallback(cleanUrl, seconds, {
+      exact,
       onStage: () => {
-        if (badge) { badge.textContent = '🔄 Trying CORS Proxy...'; badge.style.background = '#0284c7'; }
+        if (thumbReqSeq.upload === reqId && badge) { badge.textContent = '🔄 Trying CORS Proxy...'; badge.style.background = '#0284c7'; }
       }
     });
+    if (thumbReqSeq.upload !== reqId) return;
     if (img) img.src = result.thumbnailUrl;
     if (thumbInput) thumbInput.value = result.thumbnailUrl;
     const actualDisplay = formatSecondsToDisplay(result.time || seconds);
     if (badge) {
-      badge.textContent = `✨ Best Frame (${actualDisplay})`;
+      badge.textContent = exact ? `✨ Exact Frame (${actualDisplay})` : `✨ Best Frame (${actualDisplay})`;
       badge.style.background = 'rgba(16, 185, 129, 0.95)';
     }
     if (timeEl) timeEl.textContent = `Moment Captured (${actualDisplay})`;
     showToast(`Thumbnail captured at ${actualDisplay} and saved to Cloudflare R2! 🎬`, 'success');
   } catch (err) {
-    if (err && err.isAuthError) return;
+    if (thumbReqSeq.upload !== reqId || (err && err.isAuthError)) return;
     if (badge) { badge.textContent = '⚠️ Extraction failed'; badge.style.background = '#ef4444'; }
     showToast('Could not extract thumbnail: ' + err.message, 'warning');
   } finally {
-    if (loading) loading.style.display = 'none';
+    if (thumbReqSeq.upload === reqId && loading) loading.style.display = 'none';
   }
 }
 
 // ==================== Edit Modal Auto-Thumbnail ====================
-async function triggerEditModalAutoThumb(seekTime = 15) {
+async function triggerEditModalAutoThumb(seekTime = 15, exact = true) {
   const videoUrl = (document.getElementById('edit-video-url')?.value || '').trim();
   const thumbInput = document.getElementById('edit-thumb-url');
   const previewCard = document.getElementById('edit-thumb-preview-card');
@@ -3470,6 +3902,9 @@ async function triggerEditModalAutoThumb(seekTime = 15) {
     return;
   }
 
+  if (exact) userPickedThumbState.edit = true;
+  const reqId = ++thumbReqSeq.edit;
+
   const seconds = parseTimeToSeconds(seekTime);
   const displayLabel = formatSecondsToDisplay(seconds);
 
@@ -3480,25 +3915,27 @@ async function triggerEditModalAutoThumb(seekTime = 15) {
     badge.style.background = '#64748b';
   }
 
-  showToast(`Auto-fetching thumbnail from stream at ${displayLabel} (${seconds}s)... ⏳`, 'info');
+  showToast(`Fetching frame at ${displayLabel} (${seconds}s)... ⏳`, 'info');
 
   try {
     const result = await extractThumbnailWithFallback(videoUrl, seconds, {
       preserveEditOn401: true,
+      exact,
       onStage: () => {
-        if (badge) { badge.textContent = '🔄 Trying CORS Proxy...'; badge.style.background = '#0284c7'; }
+        if (thumbReqSeq.edit === reqId && badge) { badge.textContent = '🔄 Trying CORS Proxy...'; badge.style.background = '#0284c7'; }
       }
     });
+    if (thumbReqSeq.edit !== reqId) return;
     if (thumbInput) thumbInput.value = result.thumbnailUrl;
     if (previewImg) previewImg.src = result.thumbnailUrl;
     const actualDisplay = formatSecondsToDisplay(result.time || seconds);
     if (badge) {
-      badge.textContent = `✨ Best Frame (${actualDisplay})`;
+      badge.textContent = exact ? `✨ Exact Frame (${actualDisplay})` : `✨ Best Frame (${actualDisplay})`;
       badge.style.background = 'rgba(16, 185, 129, 0.95)';
     }
     showToast(`Thumbnail captured at ${actualDisplay} and saved to Cloudflare R2! 🎬`, 'success');
   } catch (err) {
-    if (err && err.isAuthError) return;
+    if (thumbReqSeq.edit !== reqId || (err && err.isAuthError)) return;
     console.warn('triggerEditModalAutoThumb error:', err);
     showToast('Could not auto-extract thumbnail: ' + err.message, 'warning');
     if (badge) {
@@ -3506,7 +3943,7 @@ async function triggerEditModalAutoThumb(seekTime = 15) {
       badge.style.background = '#ef4444';
     }
   } finally {
-    if (loading) loading.style.display = 'none';
+    if (thumbReqSeq.edit === reqId && loading) loading.style.display = 'none';
   }
 }
 
@@ -3515,6 +3952,9 @@ function onEditThumbUrlChanged() {
   const previewCard = document.getElementById('edit-thumb-preview-card');
   const previewImg = document.getElementById('edit-thumb-preview-img');
   const badge = document.getElementById('edit-thumb-badge');
+
+  thumbReqSeq.edit++;
+  userPickedThumbState.edit = Boolean(val);
 
   if (val) {
     if (previewCard) previewCard.style.display = 'block';
@@ -3536,7 +3976,7 @@ async function quickAutoThumbnail(videoId) {
   showToast(`Auto-fetching thumbnail for "${video.title}"... ⏳`, 'info');
 
   try {
-    const data = await extractThumbnailWithFallback(video.videoUrl, 15);
+    const data = await extractThumbnailWithFallback(video.videoUrl, 15, { exact: false });
     if (!data || !data.thumbnailUrl) throw new Error('No thumbnail returned');
 
     // Save update to video
@@ -3568,6 +4008,11 @@ async function quickAutoThumbnail(videoId) {
 window.autoExtractAndUploadHlsThumbnail = autoExtractAndUploadHlsThumbnail;
 window.triggerEditModalAutoThumb = triggerEditModalAutoThumb;
 window.triggerUploadAutoThumb = triggerUploadAutoThumb;
+window.triggerExternalAutoThumb = triggerExternalAutoThumb;
+window.onExtInputDebounced = onExtInputDebounced;
+window.onExtThumbUrlChanged = onExtThumbUrlChanged;
+window.handleStudioMediaImagePick = handleStudioMediaImagePick;
+window.markManualUploadThumb = markManualUploadThumb;
 window.toggleLiveScrubber = toggleLiveScrubber;
 window.stopLiveScrubber = stopLiveScrubber;
 window.captureFromScrubber = captureFromScrubber;
