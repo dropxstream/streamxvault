@@ -67,7 +67,7 @@ class LocalStorage {
 class R2Storage {
   constructor(config) {
     this.bucketName = config.bucketName;
-    this.publicUrl = config.publicUrl;
+    this.publicUrl = String(config.publicUrl || '').replace(/\/+$/, '');
     this.mode = 'r2';
     this.client = new S3Client({
       region: 'auto',
@@ -80,26 +80,29 @@ class R2Storage {
   }
 
   async upload(filename, buffer, mimetype) {
+    const cleanKey = String(filename || '').replace(/^\/+/, '');
     const command = new PutObjectCommand({
       Bucket: this.bucketName,
-      Key: filename,
+      Key: cleanKey,
       Body: buffer,
       ContentType: mimetype,
     });
     await this.client.send(command);
-    return this.getUrl(filename);
+    return this.getUrl(cleanKey);
   }
 
   async delete(filename) {
+    const cleanKey = String(filename || '').replace(/^\/+/, '');
     const command = new DeleteObjectCommand({
       Bucket: this.bucketName,
-      Key: filename,
+      Key: cleanKey,
     });
     await this.client.send(command);
   }
 
   getUrl(filename) {
-    return `${this.publicUrl}/${filename}`;
+    const cleanKey = String(filename || '').replace(/^\/+/, '');
+    return `${this.publicUrl}/${cleanKey}`;
   }
 
   async getPresignedUploadUrl(filename, contentType) {

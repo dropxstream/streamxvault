@@ -336,7 +336,7 @@
                 <label for="r2-video-url">Cloudflare R2 HLS URL (.m3u8) *</label>
                 <div style="display: flex; gap: 0.5rem;">
                   <input type="url" id="r2-video-url" placeholder="e.g. https://pub-your-id.r2.dev/video/master.m3u8" style="flex: 1;" oninput="onHlsInputDebounced(this.value)" onchange="onHlsInputDebounced(this.value)">
-                  <button type="button" class="btn btn-secondary btn-sm" onclick="triggerHlsThumbnailFetch(document.getElementById('r2-video-url').value)" title="Fetch thumbnail automatically from HLS stream">📸 Auto-Fetch</button>
+                  <button type="button" class="btn btn-secondary btn-sm" onclick="triggerHlsThumbnailFetch(document.getElementById('r2-video-url').value, true)" title="Fetch thumbnail automatically from HLS stream">📸 Auto-Fetch</button>
                 </div>
                 <p style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem;">Enter public Cloudflare R2 .m3u8 URL — thumbnail will be automatically captured from video</p>
               </div>
@@ -1122,7 +1122,7 @@
   <!-- Toast Container -->
   <div class="toast-container" id="toast-container"></div>
 
-  <script src="/js/admin.js?v=69"></script>
+  <script src="/js/admin.js?v=70"></script>
 <script>
 function showLinkExistingKeyForm() {
   var box = document.getElementById('twofa-link-existing-box');

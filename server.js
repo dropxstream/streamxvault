@@ -157,6 +157,11 @@ const ALLOWED_THUMB_HOSTS = new Set([
   'streamxvault.online',
   'www.streamxvault.online'
 ]);
+try {
+  if (process.env.R2_PUBLIC_URL) {
+    ALLOWED_THUMB_HOSTS.add(new URL(process.env.R2_PUBLIC_URL).hostname);
+  }
+} catch (e) {}
 
 let Jimp = null;
 try { Jimp = require('jimp'); } catch (err) { Jimp = null; }
@@ -292,6 +297,10 @@ app.use(express.static(path.join(__dirname, 'public'), {
       res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=120, stale-while-revalidate=600');
     }
   }
+}));
+
+app.use('/uploads', express.static(path.join(__dirname, 'uploads'), {
+  maxAge: '1d'
 }));
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -1066,25 +1075,268 @@ function parseTags(input) {
   return out;
 }
 
-// Media proxy endpoint for CORS-free thumbnail extraction and HLS inspection
-app.get('/api/admin/proxy-media', requireAdmin, async (req, res) => {
-  const targetUrl = req.query.url;
-  if (!targetUrl || !targetUrl.startsWith('http')) {
-    return res.status(400).send('Invalid URL');
-  }
+function isSafeExternalHttpUrl(rawUrl) {
   try {
-    const fetch = require('node-fetch');
-    const upstream = await fetch(targetUrl, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        'Accept': '*/*'
-      }
-    });
+    const parsed = new URL(String(rawUrl || '').trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return null;
+    if (/^(127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)) return null;
+    if (host === '[::1]' || host === '::1' || host.startsWith('[fe80:') || host.startsWith('[fc') || host.startsWith('[fd')) return null;
+    return parsed;
+  } catch (e) {
+    return null;
+  }
+}
+
+function setProxyCorsHeaders(req, res) {
+  const origin = req.headers.origin;
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Vary', 'Origin');
+  } else {
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Content-Type', upstream.headers.get('content-type') || 'application/octet-stream');
-    upstream.body.pipe(res);
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Range, Authorization, X-Admin-Token, Content-Type');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges, Content-Type');
+}
+
+function rewriteM3u8Playlist(playlistText, baseUrl) {
+  const proxyPrefix = '/api/admin/proxy-media?url=';
+  return String(playlistText || '')
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#')) {
+        // Rewrite embedded URI="..." attributes (e.g. #EXT-X-KEY, #EXT-X-MAP, #EXT-X-MEDIA)
+        return line.replace(/URI="([^"]+)"/g, (match, ref) => {
+          try {
+            const abs = new URL(ref, baseUrl).toString();
+            return `URI="${proxyPrefix}${encodeURIComponent(abs)}"`;
+          } catch (e) {
+            return match;
+          }
+        });
+      }
+      try {
+        const abs = new URL(trimmed, baseUrl).toString();
+        return `${proxyPrefix}${encodeURIComponent(abs)}`;
+      } catch (e) {
+        return line;
+      }
+    })
+    .join('\n');
+}
+
+// Media proxy endpoint for CORS-free video playback, scrubbing, and HLS/MP4 inspection
+app.options('/api/admin/proxy-media', (req, res) => {
+  setProxyCorsHeaders(req, res);
+  res.status(204).end();
+});
+
+const { Readable } = require('stream');
+
+app.get('/api/admin/proxy-media', requireAdmin, async (req, res) => {
+  const targetUrl = String(req.query.url || '').trim();
+  const parsed = isSafeExternalHttpUrl(targetUrl);
+  if (!parsed) {
+    return res.status(400).send('Invalid or unsafe media URL');
+  }
+
+  setProxyCorsHeaders(req, res);
+
+  try {
+    const upstreamHeaders = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      'Accept': '*/*',
+      'Referer': parsed.origin + '/'
+    };
+    if (req.headers.range) {
+      upstreamHeaders['Range'] = req.headers.range;
+    }
+
+    const upstream = await fetch(parsed.toString(), {
+      headers: upstreamHeaders,
+      redirect: 'follow',
+      signal: AbortSignal.timeout(30000)
+    });
+
+    const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
+    const isPlaylist = /mpegurl/i.test(contentType) || /\.m3u8$/i.test(parsed.pathname);
+
+    if (isPlaylist && upstream.ok) {
+      const playlistText = await upstream.text();
+      if (playlistText.trimStart().startsWith('#EXTM3U')) {
+        const rewritten = rewriteM3u8Playlist(playlistText, upstream.url || parsed.toString());
+        res.status(200);
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        return res.send(rewritten);
+      }
+      res.status(upstream.status);
+      res.setHeader('Content-Type', contentType);
+      return res.send(playlistText);
+    }
+
+    res.status(upstream.status);
+    res.setHeader('Content-Type', contentType);
+    const hasEncoding = !!upstream.headers.get('content-encoding');
+    ['content-range', 'accept-ranges', 'etag', 'last-modified'].forEach((h) => {
+      const val = upstream.headers.get(h);
+      if (val) res.setHeader(h, val);
+    });
+    if (!hasEncoding && upstream.headers.get('content-length')) {
+      res.setHeader('Content-Length', upstream.headers.get('content-length'));
+    }
+    if (!upstream.headers.get('accept-ranges')) {
+      res.setHeader('Accept-Ranges', 'bytes');
+    }
+
+    if (upstream.body) {
+      const nodeStream = typeof upstream.body.pipe === 'function'
+        ? upstream.body
+        : Readable.fromWeb(upstream.body);
+      req.on('close', () => {
+        try { if (!nodeStream.destroyed) nodeStream.destroy(); } catch (e) {}
+      });
+      nodeStream.on('error', (streamErr) => {
+        console.warn('Proxy upstream stream error:', streamErr.message);
+        if (!res.headersSent) res.status(502);
+        res.end();
+      });
+      return nodeStream.pipe(res);
+    }
+
+    return res.end();
   } catch (err) {
-    res.status(502).send('Proxy error: ' + err.message);
+    console.error('❌ proxy-media error:', err.message);
+    if (!res.headersSent) {
+      res.status(502).send('Proxy error: ' + err.message);
+    }
+  }
+});
+
+// Same-origin thumbnail uploader (uploads client-captured frame directly via server -> R2 with 0 browser PUT CORS)
+app.post('/api/admin/upload-thumbnail', requireAdmin, express.json({ limit: '10mb' }), async (req, res) => {
+  try {
+    const dataUrl = String((req.body && req.body.dataUrl) || '');
+    const match = dataUrl.match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i);
+    if (!match) {
+      return res.status(400).json({ error: 'Valid base64 image dataUrl (jpeg, png, webp) is required' });
+    }
+
+    const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+    const ext = mimeType === 'image/png' ? 'png' : (mimeType === 'image/webp' ? 'webp' : 'jpg');
+    const buffer = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+
+    if (!buffer.length || buffer.length > 8 * 1024 * 1024) {
+      return res.status(400).json({ error: 'Thumbnail image size invalid or exceeds 8MB limit' });
+    }
+
+    const filename = `thumbnails/auto_${Date.now()}_${Math.random().toString(36).substring(2, 7)}.${ext}`;
+    let publicUrl = '';
+    if (storage && typeof storage.upload === 'function') {
+      publicUrl = await storage.upload(filename, buffer, mimeType);
+    } else {
+      const fallbackPath = path.join(__dirname, 'uploads', filename);
+      const dir = path.dirname(fallbackPath);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(fallbackPath, buffer);
+      publicUrl = `/uploads/${filename}`;
+    }
+
+    return res.json({
+      success: true,
+      thumbnailUrl: publicUrl,
+      publicUrl,
+      key: filename
+    });
+  } catch (err) {
+    console.error('❌ upload-thumbnail error:', err.message);
+    return res.status(500).json({ error: 'Failed to store thumbnail: ' + err.message });
+  }
+});
+
+// Direct R2 Presigned & Multipart Upload endpoints for Admin panel uploads
+app.post('/api/upload/presign', requireAdmin, async (req, res) => {
+  try {
+    if (!storage || storage.mode !== 'r2' || typeof storage.getPresignedUploadUrl !== 'function') {
+      return res.json({ direct: false, message: 'Direct R2 upload not active' });
+    }
+    const body = req.body || {};
+    const filename = String(body.filename || 'file.bin');
+    const contentType = String(body.contentType || 'application/octet-stream');
+    const fileType = body.fileType === 'thumbnail' ? 'thumbnail' : 'video';
+    const id = crypto.randomUUID();
+    const ext = path.extname(filename).replace(/[^a-zA-Z0-9.]/g, '') || (fileType === 'thumbnail' ? '.jpg' : '.mp4');
+    const key = fileType === 'thumbnail' ? `thumbnails/${id}${ext}` : `videos/${id}${ext}`;
+
+    const uploadUrl = await storage.getPresignedUploadUrl(key, contentType);
+    const publicUrl = storage.getUrl(key);
+    return res.json({ direct: true, uploadUrl, publicUrl, key, id });
+  } catch (err) {
+    console.error('❌ Presign error:', err.message);
+    return res.status(500).json({ error: 'Failed to generate upload URL' });
+  }
+});
+
+app.post('/api/upload/multipart/create', requireAdmin, async (req, res) => {
+  try {
+    if (!storage || storage.mode !== 'r2' || typeof storage.createMultipartUpload !== 'function') {
+      return res.json({ direct: false });
+    }
+    const body = req.body || {};
+    const filename = String(body.filename || 'video.mp4');
+    const contentType = String(body.contentType || 'video/mp4');
+    const id = crypto.randomUUID();
+    const ext = path.extname(filename).replace(/[^a-zA-Z0-9.]/g, '') || '.mp4';
+    const key = `videos/${id}${ext}`;
+
+    const uploadId = await storage.createMultipartUpload(key, contentType);
+    const publicUrl = storage.getUrl(key);
+    return res.json({ direct: true, uploadId, key, id, publicUrl });
+  } catch (err) {
+    console.error('❌ Multipart create error:', err.message);
+    return res.status(500).json({ error: 'Failed to create multipart upload' });
+  }
+});
+
+app.post('/api/upload/multipart/presign-part', requireAdmin, async (req, res) => {
+  try {
+    const { key, uploadId, partNumber } = req.body || {};
+    if (!key || !uploadId || !partNumber) return res.status(400).json({ error: 'Missing multipart params' });
+    const url = await storage.getPresignedPartUrl(String(key), String(uploadId), Number(partNumber));
+    return res.json({ url });
+  } catch (err) {
+    console.error('❌ Multipart presign-part error:', err.message);
+    return res.status(500).json({ error: 'Failed to presign upload part' });
+  }
+});
+
+app.post('/api/upload/multipart/complete', requireAdmin, async (req, res) => {
+  try {
+    const { key, uploadId, parts } = req.body || {};
+    if (!key || !uploadId || !Array.isArray(parts)) return res.status(400).json({ error: 'Missing completion params' });
+    const publicUrl = await storage.completeMultipartUpload(String(key), String(uploadId), parts);
+    return res.json({ ok: true, publicUrl });
+  } catch (err) {
+    console.error('❌ Multipart complete error:', err.message);
+    return res.status(500).json({ error: 'Failed to complete multipart upload' });
+  }
+});
+
+app.post('/api/upload/multipart/abort', requireAdmin, async (req, res) => {
+  try {
+    const { key, uploadId } = req.body || {};
+    if (key && uploadId && storage && typeof storage.abortMultipartUpload === 'function') {
+      await storage.abortMultipartUpload(String(key), String(uploadId));
+    }
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.json({ ok: false });
   }
 });
 
@@ -1094,70 +1346,113 @@ const { execFile } = require('child_process');
 
 app.post('/api/admin/extract-video-thumbnail', requireAdmin, async (req, res) => {
   const rawVideoUrl = String((req.body && req.body.videoUrl) || '').trim();
-  let seekTime = Math.max(1, Math.round(Number(req.body && req.body.time) || 15));
+  const seekTime = Math.max(1, Math.round(Number(req.body && req.body.time) || 15));
 
-  if (!rawVideoUrl || !rawVideoUrl.startsWith('http')) {
-    return res.status(400).json({ error: 'Valid videoUrl is required' });
+  const parsedUrl = isSafeExternalHttpUrl(rawVideoUrl);
+  if (!parsedUrl) {
+    return res.status(400).json({ error: 'Valid public HTTP/HTTPS videoUrl is required' });
   }
 
   // Speed optimization: For multi-variant master HLS streams, prefer the 720p variant (video_2.m3u8)
   // to avoid downloading heavy 4K/1080p chunks over the network when generating 1280px thumbnails
-  let videoUrl = rawVideoUrl;
-  if (videoUrl.includes('/master.m3u8')) {
-    const fastVariant = videoUrl.replace('/master.m3u8', '/video_2.m3u8');
+  let videoUrl = parsedUrl.toString();
+  if (/\/master\.m3u8(\?|$)/i.test(videoUrl)) {
+    const fastVariant = videoUrl.replace(/\/master\.m3u8(\?|$)/i, '/video_2.m3u8$1');
     try {
       const headCheck = await fetch(fastVariant, { method: 'HEAD', signal: AbortSignal.timeout(2500) });
-      if (headCheck.ok) videoUrl = fastVariant;
+      const ct = String(headCheck.headers.get('content-type') || '');
+      if (headCheck.ok && !/text\/html/i.test(ct)) {
+        videoUrl = fastVariant;
+      }
     } catch (e) {}
   }
 
-  try {
-    const extractFrame = (seek) => new Promise((resolve, reject) => {
-      const args = [
-        '-analyzeduration', '2000000',
-        '-probesize', '2000000',
-        '-ss', String(seek),
-        '-i', videoUrl,
-        '-an',
-        '-sn',
-        '-vframes', '1',
-        '-f', 'image2',
-        '-q:v', '2',
-        '-vf', 'scale=1280:-1',
-        'pipe:1'
-      ];
-      execFile('ffmpeg', args, { maxBuffer: 10 * 1024 * 1024, encoding: 'buffer', timeout: 45000 }, (err, stdout, stderr) => {
-        if (err) return reject(err);
-        if (!stdout || stdout.length < 100) return reject(new Error('Empty frame output'));
-        resolve(stdout);
-      });
-    });
+  const browserUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
+  const extractFrame = (targetUrl, seek, withReferer = false) => new Promise((resolve, reject) => {
+    const args = [
+      '-user_agent', browserUa
+    ];
+    if (withReferer) {
+      args.push('-headers', `Referer: ${parsedUrl.origin}/\r\n`);
+    }
+    args.push(
+      '-analyzeduration', '2000000',
+      '-probesize', '2000000',
+      '-ss', String(seek),
+      '-i', targetUrl,
+      '-an',
+      '-sn',
+      '-frames:v', '1',
+      '-f', 'image2pipe',
+      '-c:v', 'mjpeg',
+      '-q:v', '2',
+      '-vf', 'scale=1280:-2',
+      'pipe:1'
+    );
+    execFile('ffmpeg', args, { maxBuffer: 10 * 1024 * 1024, encoding: 'buffer', timeout: 45000 }, (err, stdout, stderr) => {
+      if (err) {
+        const stderrTail = stderr ? String(stderr).trim().split(/\r?\n/).slice(-3).join(' | ') : '';
+        return reject(new Error(stderrTail || err.message));
+      }
+      if (!stdout || stdout.length < 100) return reject(new Error('Empty frame output'));
+      resolve(stdout);
+    });
+  });
+
+  try {
     let buffer = null;
     let actualTime = seekTime;
     try {
-      buffer = await extractFrame(seekTime);
+      buffer = await extractFrame(videoUrl, seekTime, false);
     } catch (e1) {
-      console.warn(`Extraction at ${seekTime}s failed, trying fallback seek:`, e1.message);
-      // Fallback 1: Half of requested time if requested time was far into video
-      if (seekTime > 60) {
+      console.warn(`Extraction at ${seekTime}s failed:`, e1.message);
+
+      // Detect if URL actually points to an HTML page rather than a media stream
+      try {
+        const probe = await fetch(videoUrl, {
+          method: 'GET',
+          headers: { 'User-Agent': browserUa, 'Range': 'bytes=0-511' },
+          signal: AbortSignal.timeout(4000)
+        });
+        const ct = String(probe.headers.get('content-type') || '');
+        if (/text\/html/i.test(ct)) {
+          return res.status(400).json({ error: 'URL points to a webpage (HTML), not a direct .mp4 or .m3u8 video stream' });
+        }
+      } catch (e) {}
+
+      // Fallback 1: Retry exact seekTime with Referer header (for hotlink-protected CDNs)
+      try {
+        buffer = await extractFrame(videoUrl, seekTime, true);
+      } catch (eRef) {
+        // Fallback 2: Try original master URL if fastVariant failed
+        if (videoUrl !== parsedUrl.toString()) {
+          try {
+            buffer = await extractFrame(parsedUrl.toString(), seekTime, false);
+            videoUrl = parsedUrl.toString();
+          } catch (eMaster) {}
+        }
+      }
+
+      // Fallback 3: Half of requested time if requested time exceeded duration
+      if (!buffer && seekTime > 60) {
         try {
           actualTime = Math.round(seekTime / 2);
-          buffer = await extractFrame(actualTime);
+          buffer = await extractFrame(videoUrl, actualTime, true);
         } catch (e2) {}
       }
-      // Fallback 2: 15s (standard scene moment)
+      // Fallback 4: 15s (standard scene moment)
       if (!buffer && seekTime !== 15) {
         try {
           actualTime = 15;
-          buffer = await extractFrame(15);
+          buffer = await extractFrame(videoUrl, 15, true);
         } catch (e3) {}
       }
-      // Fallback 3: 2s (early keyframe)
+      // Fallback 5: 2s (early keyframe)
       if (!buffer && seekTime > 2) {
         try {
           actualTime = 2;
-          buffer = await extractFrame(2);
+          buffer = await extractFrame(videoUrl, 2, true);
         } catch (e4) {
           throw new Error('FFmpeg extraction failed: ' + (e4.message || e1.message));
         }
