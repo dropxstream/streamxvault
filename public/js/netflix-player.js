@@ -1,5 +1,5 @@
 
-window.initNetflixPlayer = function(videoSrc, thumbUrl) {
+window.initNetflixPlayer = function(videoSrc, thumbUrl, videoMeta) {
   const container = document.getElementById('video-container');
   const video = document.getElementById('video-player');
   const playPauseBtn = document.getElementById('play-pause-btn');
@@ -24,8 +24,14 @@ window.initNetflixPlayer = function(videoSrc, thumbUrl) {
   const hiddenVideo = document.getElementById('preview-hidden-video');
   const previewTooltip = document.getElementById('preview-tooltip');
   const previewTimeDisplay = document.getElementById('preview-time');
-  const qualityIndicator = document.getElementById('quality-indicator');
+  const qualityIndicator = document.getElementById('quality-btn') || document.getElementById('quality-indicator');
+  const qualityMenu = document.getElementById('quality-menu');
+  const qualityWrap = document.getElementById('quality-menu-wrap');
   const poster = thumbUrl || (video && video.getAttribute('poster')) || '';
+  const QUALITY_PREF_KEY = 'sxv_preferred_quality';
+  let activeHls = null;
+  let prefetchCtrl = null;
+  let waitStallTimer = null;
 
   // Background pre-fetch of VAST pre-roll ad (reuses early prefetch if already started in watch.html)
   let prerollAdPromise = window.__sxvPrerollPromise || null;
@@ -56,17 +62,96 @@ window.initNetflixPlayer = function(videoSrc, thumbUrl) {
     previewEl.style.backgroundImage = 'url("' + String(poster).replace(/"/g, '') + '")';
   }
 
-  function setQualityLabel(label) {
-    if (qualityIndicator) qualityIndicator.textContent = 'Auto · ' + label;
+  function getPreferredQuality() {
+    try {
+      return localStorage.getItem(QUALITY_PREF_KEY) || 'auto';
+    } catch (e) {
+      return 'auto';
+    }
+  }
+
+  function savePreferredQuality(val) {
+    try {
+      localStorage.setItem(QUALITY_PREF_KEY, String(val || 'auto'));
+    } catch (e) {}
+  }
+
+  function setQualityLabel(label, isAuto) {
+    if (!qualityIndicator) return;
+    const text = label || 'Auto';
+    if (isAuto === false || text === 'Auto' || text.startsWith('Auto')) {
+      qualityIndicator.textContent = text;
+    } else {
+      qualityIndicator.textContent = 'Auto · ' + text;
+    }
+  }
+
+  function getLevelHeight(level) {
+    if (!level) return 0;
+    return level.height || (level.attrs && parseInt(String(level.attrs.RESOLUTION || '').split('x')[1], 10)) || 0;
   }
 
   function levelLabel(level) {
     if (!level) return 'Auto';
-    const height = level.height || (level.attrs && parseInt(String(level.attrs.RESOLUTION || '').split('x')[1], 10));
+    const height = getLevelHeight(level);
     if (height >= 2160) return '4K';
     if (height) return height + 'p';
     if (level.bitrate) return Math.round(level.bitrate / 1000) + ' kbps';
     return 'Auto';
+  }
+
+  function formatBitrateBadge(bitrate) {
+    if (!bitrate) return '';
+    if (bitrate >= 1000000) return (bitrate / 1000000).toFixed(1).replace(/\.0$/, '') + ' Mbps';
+    return Math.round(bitrate / 1000) + ' kbps';
+  }
+
+  function closeQualityMenu() {
+    if (qualityMenu) qualityMenu.classList.add('hidden');
+    if (qualityIndicator) qualityIndicator.setAttribute('aria-expanded', 'false');
+  }
+
+  function renderQualityMenu(options, activeValue, onSelect) {
+    if (!qualityMenu) return;
+    qualityMenu.innerHTML = '';
+    options.forEach((opt) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'quality-option' + (String(opt.value) === String(activeValue) ? ' active' : '');
+      btn.setAttribute('role', 'menuitemradio');
+      btn.setAttribute('aria-checked', String(opt.value) === String(activeValue) ? 'true' : 'false');
+      const mainSpan = document.createElement('span');
+      mainSpan.textContent = opt.label;
+      btn.appendChild(mainSpan);
+      if (opt.sub) {
+        const subSpan = document.createElement('span');
+        subSpan.className = 'quality-option-sub';
+        subSpan.textContent = opt.sub;
+        btn.appendChild(subSpan);
+      }
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        closeQualityMenu();
+        onSelect(opt);
+      });
+      qualityMenu.appendChild(btn);
+    });
+  }
+
+  if (qualityIndicator && qualityMenu) {
+    qualityIndicator.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = qualityMenu.classList.contains('hidden');
+      qualityMenu.classList.toggle('hidden', !willOpen);
+      qualityIndicator.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+    });
+    if (qualityWrap) {
+      qualityWrap.addEventListener('click', (e) => e.stopPropagation());
+    }
+    document.addEventListener('click', closeQualityMenu);
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeQualityMenu();
+    });
   }
 
   function showError(msg) {
@@ -99,58 +184,565 @@ window.initNetflixPlayer = function(videoSrc, thumbUrl) {
   debugLog('Source: ' + videoSrc);
   debugLog('HLS supported: ' + (typeof Hls !== 'undefined' && Hls.isSupported()));
 
-  function pickStartLevel(levels) {
-    if (!levels || !levels.length) return 0;
-    // Start at lowest bitrate level for instant 0-second playback without buffering stalls.
-    // HLS ABR will automatically ramp up to 720p/1080p once buffer is established.
-    let minBitrate = Infinity;
-    let best = 0;
+  function createPrefetchController(videoEl, logFn) {
+    const MAX_CACHE_BYTES = 36 * 1024 * 1024;
+    const MAX_PREFETCH_CONCURRENCY = (navigator.connection && navigator.connection.saveData) ? 1 : 2;
+    const cache = new Map();
+    const inflight = new Map();
+    const queued = [];
+    const queuedUrls = new Set();
+    const failedUrls = new Set();
+    const levelFragments = new Map();
+    let cachedBytes = 0;
+    let activeCount = 0;
+    let destroyed = false;
+
+    function getBufferedAhead() {
+      try {
+        if (!videoEl || !videoEl.buffered) return 0;
+        const t = videoEl.currentTime || 0;
+        for (let i = 0; i < videoEl.buffered.length; i++) {
+          if (t >= videoEl.buffered.start(i) - 0.15 && t <= videoEl.buffered.end(i)) {
+            return Math.max(0, videoEl.buffered.end(i) - t);
+          }
+        }
+      } catch (e) {}
+      return 0;
+    }
+
+    function takeFromCache(url) {
+      const entry = cache.get(url);
+      if (!entry) return null;
+      cache.delete(url);
+      cachedBytes = Math.max(0, cachedBytes - entry.bytes);
+      return entry;
+    }
+
+    function storeInCache(url, entry) {
+      if (destroyed || !entry || !entry.bytes) return;
+      if (entry.bytes > MAX_CACHE_BYTES * 0.6) return;
+      if (cache.has(url)) {
+        cachedBytes = Math.max(0, cachedBytes - cache.get(url).bytes);
+        cache.delete(url);
+      }
+      while (cachedBytes + entry.bytes > MAX_CACHE_BYTES && cache.size > 0) {
+        const oldestKey = cache.keys().next().value;
+        const oldest = cache.get(oldestKey);
+        cache.delete(oldestKey);
+        cachedBytes = Math.max(0, cachedBytes - (oldest ? oldest.bytes : 0));
+      }
+      cache.set(url, entry);
+      cachedBytes += entry.bytes;
+    }
+
+    function drainQueue() {
+      if (destroyed) return;
+      while (activeCount < MAX_PREFETCH_CONCURRENCY && queued.length > 0) {
+        const job = queued.shift();
+        queuedUrls.delete(job.url);
+        if (cache.has(job.url) || inflight.has(job.url) || failedUrls.has(job.url)) continue;
+        startPrefetchFetch(job.url, job.level);
+      }
+    }
+
+    function startPrefetchFetch(url, level) {
+      if (destroyed || typeof fetch !== 'function' || typeof AbortController === 'undefined') return null;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 30000);
+      const tStart = performance.now();
+      let tFirst = tStart;
+      activeCount++;
+
+      const promise = fetch(url, { mode: 'cors', credentials: 'omit', signal: controller.signal })
+        .then((res) => {
+          tFirst = Math.max(tStart, performance.now());
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          return res.arrayBuffer().then((buffer) => {
+            const tEnd = Math.max(tFirst + 1, performance.now());
+            return {
+              buffer,
+              url: res.url || url,
+              code: res.status || 200,
+              bytes: buffer.byteLength,
+              totalMs: Math.max(2, tEnd - tStart),
+              transferMs: Math.max(1, tEnd - tFirst)
+            };
+          });
+        })
+        .then((entry) => {
+          if (!destroyed) storeInCache(url, entry);
+          return entry;
+        })
+        .catch((err) => {
+          if (!controller.signal.aborted && err && err.name !== 'AbortError') {
+            failedUrls.add(url);
+          }
+          throw err;
+        })
+        .finally(() => {
+          clearTimeout(timeoutId);
+          inflight.delete(url);
+          activeCount = Math.max(0, activeCount - 1);
+          drainQueue();
+        });
+
+      const rec = { promise, controller, level };
+      inflight.set(url, rec);
+      return rec;
+    }
+
+    function enqueue(url, level) {
+      if (destroyed || !url || cache.has(url) || inflight.has(url) || queuedUrls.has(url) || failedUrls.has(url)) return;
+      queued.push({ url, level });
+      queuedUrls.add(url);
+      drainQueue();
+    }
+
+    function scheduleLookahead(frag, targetLevel, levelBitrate) {
+      if (destroyed || !frag || frag.type !== 'main' || frag.byterange) return;
+      if (frag.decryptdata && frag.decryptdata.uri) return;
+      if (getBufferedAhead() >= 55) return;
+      const frags = levelFragments.get(frag.level);
+      if (!frags || !frags.length) return;
+      const saveData = !!(navigator.connection && navigator.connection.saveData);
+      const aheadCount = (saveData || (levelBitrate && levelBitrate >= 12000000)) ? 1 : 2;
+      let queuedCount = 0;
+      for (let i = 0; i < frags.length && queuedCount < aheadCount; i++) {
+        const candidate = frags[i];
+        if (candidate && candidate.sn > frag.sn && candidate.url && !candidate.byterange) {
+          if (targetLevel >= 0 && targetLevel !== frag.level) break;
+          enqueue(candidate.url, frag.level);
+          queuedCount++;
+        }
+      }
+      if (queuedCount && logFn) {
+        logFn('Prefetched ' + queuedCount + ' upcoming segment(s) after sn=' + frag.sn);
+      }
+    }
+
+    function clearPendingForSwitch(keepLevel) {
+      queued.length = 0;
+      queuedUrls.clear();
+      for (const [url, rec] of inflight.entries()) {
+        if (keepLevel === undefined || keepLevel === null || rec.level !== keepLevel) {
+          try { rec.controller.abort(); } catch (e) {}
+          inflight.delete(url);
+        }
+      }
+    }
+
+    function destroy() {
+      destroyed = true;
+      clearPendingForSwitch(null);
+      cache.clear();
+      levelFragments.clear();
+      failedUrls.clear();
+      cachedBytes = 0;
+    }
+
+    return {
+      cache,
+      inflight,
+      levelFragments,
+      takeFromCache,
+      scheduleLookahead,
+      clearPendingForSwitch,
+      destroy
+    };
+  }
+
+  function createSmartFragLoaderClass(ctrl) {
+    const BaseLoader = (typeof Hls !== 'undefined' && Hls.DefaultConfig && Hls.DefaultConfig.loader)
+      ? Hls.DefaultConfig.loader
+      : null;
+
+    function SmartFragLoader(config) {
+      this._base = BaseLoader ? new BaseLoader(config) : null;
+      this.stats = this._base ? this._base.stats : {
+        aborted: false,
+        loaded: 0,
+        retry: 0,
+        total: 0,
+        chunkCount: 0,
+        bwEstimate: 0,
+        loading: { start: 0, first: 0, end: 0 },
+        parsing: { start: 0, end: 0 },
+        buffering: { start: 0, first: 0, end: 0 }
+      };
+      this.context = null;
+      this.config = config;
+      this.callbacks = null;
+      this._mode = 'base';
+      this._attachedUrl = null;
+      this._timeoutId = null;
+    }
+
+    SmartFragLoader.prototype.load = function(context, config, callbacks) {
+      this.context = context;
+      this.config = config;
+      this.callbacks = callbacks;
+      const canHandle = ctrl &&
+        context &&
+        context.responseType === 'arraybuffer' &&
+        !context.rangeEnd &&
+        (!context.headers || Object.keys(context.headers).length === 0);
+
+      if (canHandle) {
+        const cached = ctrl.takeFromCache(context.url);
+        if (cached) {
+          this._mode = 'cache';
+          Promise.resolve().then(() => {
+            if (this.stats.aborted || !this.callbacks) return;
+            const now = performance.now();
+            const totalMs = Math.max(2, cached.totalMs);
+            const transferMs = Math.max(1, Math.min(totalMs, cached.transferMs));
+            this.stats.loading.start = now - totalMs;
+            this.stats.loading.first = now - transferMs;
+            this.stats.loading.end = now;
+            this.stats.loaded = this.stats.total = cached.bytes;
+            this.stats.bwEstimate = (cached.bytes * 8000) / totalMs;
+            if (this.callbacks.onProgress) {
+              this.callbacks.onProgress(this.stats, context, cached.buffer, null);
+            }
+            if (!this.stats.aborted && this.callbacks) {
+              this.callbacks.onSuccess({ url: cached.url, data: cached.buffer, code: cached.code }, this.stats, context, null);
+            }
+          });
+          return;
+        }
+
+        const pending = ctrl.inflight.get(context.url);
+        if (pending) {
+          this._mode = 'inflight';
+          this._attachedUrl = context.url;
+          const loadPolicy = config && config.loadPolicy;
+          const maxLoadTimeMs = (loadPolicy && loadPolicy.maxLoadTimeMs) || 30000;
+          this._timeoutId = setTimeout(() => {
+            if (this.stats.aborted || !this.callbacks || this._mode !== 'inflight') return;
+            this._mode = 'done';
+            try { pending.controller.abort(); } catch (e) {}
+            if (this.callbacks.onTimeout) {
+              this.callbacks.onTimeout(this.stats, context, null);
+            } else if (this.callbacks.onError) {
+              this.callbacks.onError({ code: 0, text: 'timeout' }, context, null, this.stats);
+            }
+          }, maxLoadTimeMs);
+
+          pending.promise.then((entry) => {
+            clearTimeout(this._timeoutId);
+            this._timeoutId = null;
+            if (this.stats.aborted || !this.callbacks || this._mode !== 'inflight') return;
+            this._mode = 'done';
+            ctrl.takeFromCache(context.url);
+            const now = performance.now();
+            const totalMs = Math.max(2, entry.totalMs);
+            const transferMs = Math.max(1, Math.min(totalMs, entry.transferMs));
+            this.stats.loading.start = now - totalMs;
+            this.stats.loading.first = now - transferMs;
+            this.stats.loading.end = now;
+            this.stats.loaded = this.stats.total = entry.bytes;
+            this.stats.bwEstimate = (entry.bytes * 8000) / totalMs;
+            if (this.callbacks.onProgress) {
+              this.callbacks.onProgress(this.stats, context, entry.buffer, null);
+            }
+            if (!this.stats.aborted && this.callbacks) {
+              this.callbacks.onSuccess({ url: entry.url, data: entry.buffer, code: entry.code }, this.stats, context, null);
+            }
+          }).catch(() => {
+            clearTimeout(this._timeoutId);
+            this._timeoutId = null;
+            if (this.stats.aborted || !this.callbacks || this._mode !== 'inflight') return;
+            this._mode = 'base';
+            if (this._base) {
+              this._base.load(context, config, callbacks);
+            } else {
+              this.callbacks.onError({ code: 0, text: 'prefetch fallback failed' }, context, null, this.stats);
+            }
+          });
+          return;
+        }
+      }
+
+      this._mode = 'base';
+      if (this._base) {
+        return this._base.load(context, config, callbacks);
+      }
+      if (callbacks && callbacks.onError) {
+        callbacks.onError({ code: 0, text: 'No base loader available' }, context, null, this.stats);
+      }
+    };
+
+    SmartFragLoader.prototype.abort = function() {
+      clearTimeout(this._timeoutId);
+      this._timeoutId = null;
+      this.stats.aborted = true;
+      if (this._mode === 'base' && this._base) {
+        return this._base.abort();
+      }
+      if (this._mode === 'inflight' && this._attachedUrl && ctrl) {
+        const pending = ctrl.inflight.get(this._attachedUrl);
+        if (pending) {
+          try { pending.controller.abort(); } catch (e) {}
+          ctrl.inflight.delete(this._attachedUrl);
+        }
+      }
+      this._mode = 'aborted';
+      if (this.callbacks && this.callbacks.onAbort) {
+        this.callbacks.onAbort(this.stats, this.context, null);
+      }
+    };
+
+    SmartFragLoader.prototype.destroy = function() {
+      clearTimeout(this._timeoutId);
+      this._timeoutId = null;
+      this.callbacks = null;
+      if (this._base && typeof this._base.destroy === 'function') {
+        this._base.destroy();
+      }
+      this.context = null;
+      this.config = null;
+    };
+
+    return SmartFragLoader;
+  }
+
+  function findLevelIndexForHeight(levels, targetHeight) {
+    if (!levels || !levels.length || !targetHeight) return -1;
+    let exact = -1;
+    let nearestBelow = -1;
+    let nearestBelowHeight = -1;
     for (let i = 0; i < levels.length; i++) {
-      const b = levels[i].bitrate || (levels[i].height ? levels[i].height * 1000 : 99999999);
-      if (b < minBitrate) {
-        minBitrate = b;
+      const h = getLevelHeight(levels[i]);
+      if (h === targetHeight) {
+        exact = i;
+        break;
+      }
+      if (h > 0 && h < targetHeight && h > nearestBelowHeight) {
+        nearestBelowHeight = h;
+        nearestBelow = i;
+      }
+    }
+    return exact >= 0 ? exact : nearestBelow;
+  }
+
+  function findMaxNon4kLevel(levels) {
+    let best = -1;
+    let bestBitrate = -1;
+    for (let i = 0; i < (levels || []).length; i++) {
+      const h = getLevelHeight(levels[i]);
+      const b = levels[i].bitrate || 0;
+      if ((!h || h < 2160) && b >= bestBitrate) {
+        bestBitrate = b;
         best = i;
       }
     }
     return best;
   }
 
+  function pickStartLevel(levels) {
+    if (!levels || !levels.length) return 0;
+    const pref = getPreferredQuality();
+    if (pref !== 'auto') {
+      const prefH = parseInt(pref, 10);
+      const matched = findLevelIndexForHeight(levels, prefH);
+      if (matched >= 0) return matched;
+    }
+    // Start safely at <= 540p (<= 3 Mbps) for instant 0-second startup without initial stalls.
+    let safeBest = -1;
+    let safeBitrate = -1;
+    let lowest = 0;
+    let lowestBitrate = Infinity;
+    for (let i = 0; i < levels.length; i++) {
+      const h = getLevelHeight(levels[i]);
+      const b = levels[i].bitrate || (h ? h * 4000 : 99999999);
+      if (b < lowestBitrate) {
+        lowestBitrate = b;
+        lowest = i;
+      }
+      if ((h && h <= 540) || b <= 3000000) {
+        if (b > safeBitrate) {
+          safeBitrate = b;
+          safeBest = i;
+        }
+      }
+    }
+    return safeBest >= 0 ? safeBest : lowest;
+  }
+
+  function stepDownHlsOnStall(hls, reason) {
+    if (!hls || hls.manualLevel >= 0) return false;
+    const levels = hls.levels || [];
+    if (levels.length <= 1) return false;
+    const active = hls.currentLevel >= 0 ? hls.currentLevel : hls.loadLevel;
+    if (active <= 0) return false;
+    const lower = Math.max(0, active - 1);
+    hls.autoLevelCapping = lower;
+    hls.nextLoadLevel = lower;
+    debugLog('Auto-stepping down to ' + levelLabel(levels[lower]) + ' (' + reason + ')');
+    setQualityLabel(levelLabel(levels[lower]), true);
+    if (prefetchCtrl) prefetchCtrl.clearPendingForSwitch(lower);
+    return true;
+  }
+
   function loadHls(src) {
+    if (prefetchCtrl) prefetchCtrl.destroy();
+    prefetchCtrl = createPrefetchController(video, debugLog);
+    const SmartLoader = createSmartFragLoaderClass(prefetchCtrl);
+
     const hls = new Hls({
       enableWorker: true,
-      startLevel: -1,
-      capLevelToPlayerSize: true,
-      autoStartLoad: true,
+      autoStartLoad: false,
+      capLevelToPlayerSize: false,
+      fLoader: SmartLoader,
       backBufferLength: 30,
-      maxBufferLength: 20,
-      maxMaxBufferLength: 40,
-      abrEwmaDefaultEstimate: 500000
+      maxBufferLength: 60,
+      maxMaxBufferLength: 120,
+      maxBufferSize: 180 * 1000 * 1000,
+      maxBufferHole: 0.5,
+      highBufferWatchdogPeriod: 2,
+      nudgeOffset: 0.1,
+      nudgeMaxRetry: 5,
+      fragLoadingTimeOut: 30000,
+      fragLoadingMaxRetry: 6,
+      fragLoadingRetryDelay: 1000,
+      manifestLoadingTimeOut: 20000,
+      levelLoadingTimeOut: 20000,
+      abrEwmaDefaultEstimate: 1200000,
+      abrBandWidthFactor: 0.65,
+      abrBandWidthUpFactor: 0.45,
+      abrEwmaFastVoD: 4.0,
+      abrEwmaSlowVoD: 12.0,
+      abrMaxWithRealBitrate: true,
+      startFragPrefetch: true
     });
+    activeHls = hls;
     window.__sxvHls = hls;
 
-    hls.on(Hls.Events.MANIFEST_PARSED, (event, data) => {
-      debugLog('Manifest parsed: ' + data.levels.length + ' quality levels');
-      data.levels.forEach((level, i) => {
-        debugLog('  Level ' + i + ': ' + (level.height || '?') + 'p @ ' + Math.round(level.bitrate / 1000) + 'kbps');
+    let maxNon4kIdx = -1;
+    let highBwStreak = 0;
+    let stallCooldownUntil = 0;
+    let stallHoldTimer = null;
+
+    function buildHlsMenu(selectedValue) {
+      const levels = hls.levels || [];
+      const sorted = levels.map((lvl, idx) => ({ lvl, idx, h: getLevelHeight(lvl), b: lvl.bitrate || 0 }))
+        .sort((a, b) => (b.h - a.h) || (b.b - a.b));
+      const opts = [{ value: 'auto', label: 'Auto (Smart)', sub: 'Adapts to speed' }];
+      sorted.forEach((item) => {
+        opts.push({
+          value: String(item.idx),
+          label: levelLabel(item.lvl),
+          sub: formatBitrateBadge(item.b)
+        });
       });
-      const start = pickStartLevel(hls.levels);
+      renderQualityMenu(opts, selectedValue, (chosen) => {
+        if (chosen.value === 'auto') {
+          savePreferredQuality('auto');
+          hls.currentLevel = -1;
+          hls.autoLevelCapping = (maxNon4kIdx >= 0 && highBwStreak < 2) ? maxNon4kIdx : -1;
+          const active = hls.currentLevel >= 0 ? hls.levels[hls.currentLevel] : hls.levels[hls.loadLevel];
+          setQualityLabel(active ? levelLabel(active) : 'Auto', true);
+          buildHlsMenu('auto');
+        } else {
+          const idx = parseInt(chosen.value, 10);
+          const lvl = levels[idx];
+          if (!isNaN(idx) && lvl) {
+            savePreferredQuality(String(getLevelHeight(lvl) || levelLabel(lvl)));
+            hls.autoLevelCapping = -1;
+            hls.currentLevel = idx;
+            hls.nextLoadLevel = idx;
+            prefetchCtrl.clearPendingForSwitch(idx);
+            setQualityLabel(levelLabel(lvl), false);
+            buildHlsMenu(String(idx));
+          }
+        }
+      });
+    }
+
+    hls.on(Hls.Events.MANIFEST_PARSED, (event, data) => {
+      const levels = data.levels || hls.levels || [];
+      debugLog('Manifest parsed: ' + levels.length + ' quality levels');
+      levels.forEach((level, i) => {
+        debugLog('  Level ' + i + ': ' + (level.height || '?') + 'p @ ' + Math.round((level.bitrate || 0) / 1000) + 'kbps');
+      });
+
+      const pref = getPreferredQuality();
+      const start = pickStartLevel(levels);
+      maxNon4kIdx = findMaxNon4kLevel(levels);
       hls.startLevel = start;
-      setQualityLabel(levelLabel(hls.levels[start]));
+
+      if (pref !== 'auto') {
+        hls.autoLevelCapping = -1;
+        hls.currentLevel = start;
+        setQualityLabel(levelLabel(levels[start]), false);
+        buildHlsMenu(String(start));
+      } else {
+        if (maxNon4kIdx >= 0 && maxNon4kIdx < levels.length - 1) {
+          hls.autoLevelCapping = maxNon4kIdx;
+        }
+        hls.currentLevel = -1;
+        setQualityLabel(levelLabel(levels[start]), true);
+        buildHlsMenu('auto');
+      }
+      hls.startLoad(0);
+    });
+
+    hls.on(Hls.Events.LEVEL_LOADED, (event, data) => {
+      if (data && data.details && data.details.fragments) {
+        prefetchCtrl.levelFragments.set(data.level, data.details.fragments);
+      }
+    });
+
+    hls.on(Hls.Events.LEVEL_SWITCHING, (event, data) => {
+      if (data && typeof data.level === 'number') {
+        prefetchCtrl.clearPendingForSwitch(data.level);
+      }
     });
 
     hls.on(Hls.Events.LEVEL_SWITCHED, (event, data) => {
       debugLog('Quality switched to level ' + data.level);
-      setQualityLabel(levelLabel(hls.levels[data.level]));
+      const lvl = hls.levels && hls.levels[data.level];
+      setQualityLabel(levelLabel(lvl), hls.manualLevel < 0);
     });
 
-    hls.on(Hls.Events.FRAG_LOADED, () => {
+    hls.on(Hls.Events.FRAG_LOADING, (event, data) => {
+      if (data && data.frag) {
+        const target = hls.manualLevel >= 0 ? hls.manualLevel : hls.nextAutoLevel;
+        const activeLvl = hls.levels && hls.levels[data.frag.level];
+        prefetchCtrl.scheduleLookahead(data.frag, target, activeLvl ? activeLvl.bitrate : 0);
+      }
+    });
+
+    hls.on(Hls.Events.FRAG_LOADED, (event, data) => {
       networkRetries = 0;
       if (!video.paused) {
         container.classList.remove('loading');
       }
+      const frag = data && data.frag;
+      const stats = data && data.frag && data.frag.stats;
+      const bw = hls.bandwidthEstimate || (stats && stats.bwEstimate) || 0;
+      if (frag) {
+        const target = hls.manualLevel >= 0 ? hls.manualLevel : hls.nextAutoLevel;
+        const activeLvl = hls.levels && hls.levels[frag.level];
+        prefetchCtrl.scheduleLookahead(frag, target, activeLvl ? activeLvl.bitrate : 0);
+      }
+      // Unlock 4K in Auto mode only after proving sustained >= 28 Mbps over real segments
+      if (hls.manualLevel < 0 && maxNon4kIdx >= 0 && Date.now() >= stallCooldownUntil) {
+        const loadedBytes = (stats && stats.loaded) || 0;
+        if (loadedBytes >= 400000 && bw >= 28000000) {
+          highBwStreak++;
+          if (highBwStreak >= 2 && hls.autoLevelCapping !== -1) {
+            hls.autoLevelCapping = -1;
+            debugLog('Sustained high bandwidth detected (' + Math.round(bw / 1000000) + ' Mbps), unlocked 4K auto ABR');
+          }
+        } else if (loadedBytes >= 250000 && bw > 0 && bw < 20000000) {
+          highBwStreak = 0;
+        }
+      }
     });
 
     hls.on(Hls.Events.ERROR, function (event, data) {
+      if (!data) return;
       debugLog('HLS Error: ' + data.type + ' / ' + data.details + ' (fatal: ' + data.fatal + ')');
       if (data.details === 'manifestLoadError' || data.details === 'manifestLoadTimeOut') {
         const fixed = repairClientHlsUrl(src);
@@ -161,14 +753,32 @@ window.initNetflixPlayer = function(videoSrc, thumbUrl) {
           return;
         }
       }
+      if (!data.fatal && (data.details === 'bufferStalledError' || data.details === 'fragLoadTimeOut')) {
+        const now = Date.now();
+        if (now >= stallCooldownUntil) {
+          highBwStreak = 0;
+          stallCooldownUntil = now + 20000;
+          if (stepDownHlsOnStall(hls, data.details)) {
+            clearTimeout(stallHoldTimer);
+            stallHoldTimer = setTimeout(() => {
+              if (activeHls === hls && hls.manualLevel < 0) {
+                hls.autoLevelCapping = (maxNon4kIdx >= 0 && highBwStreak < 2) ? maxNon4kIdx : -1;
+              }
+            }, 60000);
+          }
+        }
+      }
       if (data.fatal) {
         switch (data.type) {
           case Hls.ErrorTypes.NETWORK_ERROR:
             networkRetries++;
-            if (networkRetries <= 3) {
+            if (networkRetries <= 4) {
               const levels = hls.levels || [];
-              const safer = levels.findIndex((l) => l.height && l.height <= 1080);
-              if (safer >= 0) hls.currentLevel = safer;
+              const safer = levels.findIndex((l) => getLevelHeight(l) && getLevelHeight(l) <= 720);
+              if (safer >= 0 && hls.manualLevel < 0) {
+                hls.autoLevelCapping = safer;
+                hls.currentLevel = safer;
+              }
               hls.startLoad();
             } else {
               showError('Video stream unavailable');
@@ -176,11 +786,11 @@ window.initNetflixPlayer = function(videoSrc, thumbUrl) {
             }
             break;
           case Hls.ErrorTypes.MEDIA_ERROR:
-            debugLog('Media error — drop to 1080p and recover');
+            debugLog('Media error — drop to safe quality and recover');
             {
               const levels = hls.levels || [];
-              const safer = levels.findIndex((l) => l.height && l.height <= 1080 && l.height >= 720);
-              if (safer >= 0) {
+              const safer = levels.findIndex((l) => getLevelHeight(l) && getLevelHeight(l) <= 1080 && getLevelHeight(l) >= 540);
+              if (safer >= 0 && hls.manualLevel < 0) {
                 hls.currentLevel = safer;
                 hls.autoLevelCapping = safer;
               }
@@ -195,9 +805,85 @@ window.initNetflixPlayer = function(videoSrc, thumbUrl) {
       }
     });
 
+    hls.on(Hls.Events.DESTROYING, () => {
+      clearTimeout(stallHoldTimer);
+      if (prefetchCtrl) prefetchCtrl.destroy();
+    });
+
     hls.loadSource(src);
     hls.attachMedia(video);
-    setQualityLabel('Auto');
+    setQualityLabel('Auto', true);
+  }
+
+  function setupDirectMp4Playback(defaultSrc) {
+    video.preload = 'auto';
+    const opts = [];
+    const seenUrls = new Set();
+    const downloads = (videoMeta && videoMeta.downloads && typeof videoMeta.downloads === 'object') ? videoMeta.downloads : {};
+    const order = ['4K', '1080p', '720p', '480p'];
+    order.forEach((key) => {
+      const u = downloads[key];
+      if (u && typeof u === 'string' && !seenUrls.has(u)) {
+        seenUrls.add(u);
+        opts.push({
+          value: key,
+          label: key + (u === defaultSrc ? ' (Default)' : ''),
+          sub: u === defaultSrc ? 'Original' : 'Alt stream',
+          url: u
+        });
+      }
+    });
+    if (!seenUrls.has(defaultSrc)) {
+      opts.unshift({
+        value: 'default',
+        label: 'Original',
+        sub: 'Direct MP4',
+        url: defaultSrc
+      });
+    }
+
+    let currentVal = (opts.find((o) => o.url === defaultSrc) || opts[0]).value;
+    let initialUrl = defaultSrc;
+    const pref = getPreferredQuality();
+    if (pref !== 'auto') {
+      const prefLabel = parseInt(pref, 10) >= 2160 ? '4K' : pref + 'p';
+      const match = opts.find((o) => o.value === prefLabel);
+      if (match) {
+        currentVal = match.value;
+        initialUrl = match.url;
+      }
+    }
+
+    function refreshMp4Menu() {
+      const currentOpt = opts.find((o) => o.value === currentVal) || opts[0];
+      setQualityLabel(currentOpt.value === 'default' ? 'Direct' : currentOpt.value, false);
+      renderQualityMenu(opts, currentVal, (chosen) => {
+        if (!chosen || !chosen.url || chosen.value === currentVal) return;
+        currentVal = chosen.value;
+        if (chosen.value === 'default') {
+          savePreferredQuality('auto');
+        } else {
+          savePreferredQuality(chosen.value === '4K' ? '2160' : chosen.value.replace('p', ''));
+        }
+        const resumeTime = video.currentTime || 0;
+        const shouldPlay = !video.paused && !video.ended;
+        container.classList.add('loading');
+        const onLoadedMeta = () => {
+          video.removeEventListener('loadedmetadata', onLoadedMeta);
+          if (resumeTime > 0 && isFinite(video.duration)) {
+            try { video.currentTime = Math.min(resumeTime, Math.max(0, video.duration - 0.5)); } catch (e) {}
+          }
+          if (shouldPlay) video.play().catch(() => {});
+        };
+        video.addEventListener('loadedmetadata', onLoadedMeta);
+        video.src = chosen.url;
+        video.load();
+        refreshMp4Menu();
+      });
+    }
+
+    video.src = initialUrl;
+    refreshMp4Menu();
   }
 
   function repairClientHlsUrl(src) {
@@ -226,15 +912,15 @@ window.initNetflixPlayer = function(videoSrc, thumbUrl) {
       loadHls(videoSrc);
     } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
       debugLog('Using Safari native HLS');
+      video.preload = 'auto';
       video.src = videoSrc;
-      setQualityLabel('Auto');
+      setQualityLabel('Auto', true);
     } else {
       showError("Your browser does not support HLS video");
     }
   } else if (videoSrc) {
     debugLog('Using direct MP4 playback');
-    video.src = videoSrc;
-    setQualityLabel('Auto');
+    setupDirectMp4Playback(videoSrc);
   } else {
     showError("No video URL provided");
   }
@@ -603,15 +1289,49 @@ window.initNetflixPlayer = function(videoSrc, thumbUrl) {
     }
   }
 
+  function clearWaitStallTimer() {
+    if (waitStallTimer) {
+      clearTimeout(waitStallTimer);
+      waitStallTimer = null;
+    }
+  }
+
+  video.addEventListener('seeking', () => {
+    clearWaitStallTimer();
+    if (prefetchCtrl) prefetchCtrl.clearPendingForSwitch(null);
+  });
+
+  video.addEventListener('pause', clearWaitStallTimer);
+  video.addEventListener('ended', clearWaitStallTimer);
+
   video.addEventListener('waiting', () => {
     debugLog('Video buffering...');
     if (!video.paused && video.readyState < 3) {
       container.classList.add('loading');
+      clearWaitStallTimer();
+      const stallPos = video.currentTime;
+      waitStallTimer = setTimeout(() => {
+        waitStallTimer = null;
+        if (video.paused || video.seeking || video.ended || video.readyState >= 3) return;
+        if (Math.abs(video.currentTime - stallPos) > 0.2) return;
+        if (activeHls) {
+          stepDownHlsOnStall(activeHls, 'playback waiting > 3.5s');
+        } else if (video.buffered) {
+          // Nudge past tiny MP4 keyframe/audio gap if buffered ahead already exists
+          for (let i = 0; i < video.buffered.length; i++) {
+            if (video.buffered.start(i) <= stallPos && video.buffered.end(i) > stallPos + 0.5) {
+              try { video.currentTime = stallPos + 0.08; } catch (e) {}
+              break;
+            }
+          }
+        }
+      }, 3500);
     }
   });
 
   video.addEventListener('playing', () => {
     debugLog('Video playing');
+    clearWaitStallTimer();
     container.classList.remove('loading');
     updatePlayBtn();
   });
@@ -619,6 +1339,7 @@ window.initNetflixPlayer = function(videoSrc, thumbUrl) {
   video.addEventListener('canplay', () => {
     debugLog('canplay fired, readyState: ' + video.readyState);
     if (!video.paused) {
+      clearWaitStallTimer();
       container.classList.remove('loading');
     }
     updatePlayBtn();
@@ -626,6 +1347,7 @@ window.initNetflixPlayer = function(videoSrc, thumbUrl) {
 
   video.addEventListener('canplaythrough', () => {
     if (!video.paused) {
+      clearWaitStallTimer();
       container.classList.remove('loading');
     }
     updatePlayBtn();

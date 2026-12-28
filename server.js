@@ -157,11 +157,54 @@ const ALLOWED_THUMB_HOSTS = new Set([
   'streamxvault.online',
   'www.streamxvault.online'
 ]);
+const R2_ORIGIN_ALIASES = new Set([
+  'https://pub-35e5e185c71b4d2292a6cae626c19d3d.r2.dev'
+]);
 try {
   if (process.env.R2_PUBLIC_URL) {
-    ALLOWED_THUMB_HOSTS.add(new URL(process.env.R2_PUBLIC_URL).hostname);
+    const u = new URL(process.env.R2_PUBLIC_URL);
+    ALLOWED_THUMB_HOSTS.add(u.hostname);
+    R2_ORIGIN_ALIASES.add(u.origin);
   }
 } catch (e) {}
+const R2_CDN_ORIGIN = (() => {
+  try {
+    const raw = String(process.env.R2_CDN_URL || process.env.CDN_MEDIA_URL || '').trim();
+    if (!raw) return '';
+    const u = new URL(raw);
+    ALLOWED_THUMB_HOSTS.add(u.hostname);
+    return u.origin;
+  } catch (e) {
+    return '';
+  }
+})();
+
+function rewriteMediaUrl(url) {
+  if (!R2_CDN_ORIGIN || typeof url !== 'string' || !url) return url;
+  try {
+    const parsed = new URL(url);
+    if (R2_ORIGIN_ALIASES.has(parsed.origin)) {
+      return R2_CDN_ORIGIN + parsed.pathname + parsed.search + parsed.hash;
+    }
+  } catch (e) {}
+  return url;
+}
+
+function withCdnUrls(video) {
+  if (!video || !R2_CDN_ORIGIN) return video;
+  const copy = Object.assign({}, video, {
+    videoUrl: rewriteMediaUrl(video.videoUrl),
+    thumbnailUrl: rewriteMediaUrl(video.thumbnailUrl)
+  });
+  if (video.downloads && typeof video.downloads === 'object') {
+    const dlCopy = {};
+    Object.keys(video.downloads).forEach((k) => {
+      dlCopy[k] = rewriteMediaUrl(video.downloads[k]);
+    });
+    copy.downloads = dlCopy;
+  }
+  return copy;
+}
 
 let Jimp = null;
 try { Jimp = require('jimp'); } catch (err) { Jimp = null; }
@@ -2099,19 +2142,20 @@ function handleSitemap(req, res) {
 
 app.get('/api/videos', (req, res) => {
   res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=120');
-  res.json(loadVideos().filter((video) => video && video.published !== false));
+  res.json(loadVideos().filter((video) => video && video.published !== false).map(withCdnUrls));
 });
 
 app.get('/api/videos/:id/downloads', (req, res) => {
   const video = loadVideos().find((item) => item && item.id === req.params.id);
   if (!video) return res.status(404).json({ error: 'Video not found' });
-  res.json({ downloads: video.downloads || {} });
+  const mapped = withCdnUrls(video);
+  res.json({ downloads: mapped.downloads || {} });
 });
 
 app.get('/api/videos/:id', (req, res) => {
   const video = loadVideos().find((item) => item && item.id === req.params.id);
   if (!video) return res.status(404).json({ error: 'Video not found' });
-  res.json(video);
+  res.json(withCdnUrls(video));
 });
 app.get(['/admin', '/admin.html'], (req, res) => {
   res.setHeader('X-Robots-Tag', 'noindex, nofollow');
@@ -2558,9 +2602,9 @@ app.delete('/api/admin/contact/messages/:id', requireAdmin, async (req, res) => 
 });
 
 app.get('/api/embed/:id', (req, res) => {
-  const videos = loadVideos();
-  const video = videos.find(v => v.id === req.params.id);
-  if (!video || video.published === false) return res.status(404).send('Video not found');
+  const rawVideo = loadVideos().find(v => v.id === req.params.id);
+  if (!rawVideo || rawVideo.published === false) return res.status(404).send('Video not found');
+  const video = withCdnUrls(rawVideo);
   res.removeHeader('X-Frame-Options');
   res.setHeader('Content-Security-Policy', "frame-ancestors *");
   const title = (video.title || 'Video').replace(/"/g, '&quot;');
@@ -2568,17 +2612,75 @@ app.get('/api/embed/:id', (req, res) => {
   const videoUrl = video.videoUrl || '';
   const canonicalUrl = `${SITE}/watch?v=${encodeURIComponent(video.id)}`;
   const isHls = videoUrl.includes('.m3u8');
+  let mediaOrigin = '';
+  try { mediaOrigin = new URL(videoUrl).origin; } catch (e) {}
   res.send(`<!DOCTYPE html><html><head>
     <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <title>${title}</title>
     <link rel="canonical" href="${canonicalUrl}">
+    ${mediaOrigin ? `<link rel="preconnect" href="${mediaOrigin}" ${isHls ? 'crossorigin' : ''}>` : ''}
     <style>*{margin:0;padding:0}body{background:#000}video{width:100%;height:100vh;object-fit:contain}</style>
-    ${isHls ? '<script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>' : ''}
+    ${isHls ? '<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.8/dist/hls.min.js"></script>' : ''}
   </head><body>
-    <video id="player" controls playsinline ${thumb ? `poster="${thumb}"` : ''} ${!isHls ? `src="${videoUrl}"` : ''}></video>
+    <video id="player" controls playsinline preload="auto" ${thumb ? `poster="${thumb.replace(/"/g, '&quot;')}"` : ''} ${!isHls ? `src="${videoUrl.replace(/"/g, '&quot;')}"` : ''}></video>
     ${isHls ? `<script>
-      if(Hls.isSupported()){var h=new Hls();h.loadSource("${videoUrl}");h.attachMedia(document.getElementById("player"));}
-      else if(document.getElementById("player").canPlayType("application/vnd.apple.mpegurl")){document.getElementById("player").src="${videoUrl}";}
+      (function(){
+        var v = document.getElementById("player");
+        var src = ${JSON.stringify(videoUrl)};
+        if (typeof Hls !== "undefined" && Hls.isSupported()) {
+          var h = new Hls({
+            enableWorker: true,
+            autoStartLoad: false,
+            capLevelToPlayerSize: false,
+            backBufferLength: 30,
+            maxBufferLength: 60,
+            maxMaxBufferLength: 120,
+            maxBufferSize: 180 * 1000 * 1000,
+            fragLoadingTimeOut: 30000,
+            fragLoadingMaxRetry: 6,
+            manifestLoadingTimeOut: 20000,
+            levelLoadingTimeOut: 20000,
+            abrEwmaDefaultEstimate: 2000000,
+            abrBandWidthFactor: 0.65,
+            abrBandWidthUpFactor: 0.45,
+            abrEwmaFastVoD: 4,
+            abrEwmaSlowVoD: 12,
+            abrMaxWithRealBitrate: true
+          });
+          h.on(Hls.Events.MANIFEST_PARSED, function(_, data) {
+            var levels = data.levels || [];
+            var best = 0;
+            for (var i = 0; i < levels.length; i++) {
+              var ht = levels[i].height || 0;
+              if (ht && ht <= 720) best = i;
+            }
+            h.startLevel = best;
+            h.currentLevel = best;
+            h.startLoad(0);
+          });
+          var lastDrop = 0;
+          h.on(Hls.Events.ERROR, function(_, data) {
+            if (!data) return;
+            if (data.details === "bufferStalledError" || data.details === "fragLoadTimeOut") {
+              var now = Date.now();
+              if (now - lastDrop > 15000 && h.currentLevel > 0) {
+                lastDrop = now;
+                var lower = h.currentLevel - 1;
+                h.autoLevelCapping = lower;
+                h.nextLoadLevel = lower;
+              }
+            }
+            if (data.fatal) {
+              if (data.type === Hls.ErrorTypes.NETWORK_ERROR) h.startLoad();
+              else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) h.recoverMediaError();
+            }
+          });
+          h.loadSource(src);
+          h.attachMedia(v);
+        } else if (v.canPlayType("application/vnd.apple.mpegurl")) {
+          v.src = src;
+        }
+      })();
     </script>` : ''}
   </body></html>`);
 });
@@ -3082,7 +3184,7 @@ app.get('/watch', (req, res) => {
       const isHls = videoSrc.includes('.m3u8');
       const mimeType = isHls ? 'application/x-mpegURL' : 'video/mp4';
       ssrPlayerHtml = '<div class="video-container" id="video-container">' +
-        '<video id="video-player" class="video-player" preload="metadata" playsinline controls poster="' + safeThumbnail + '">' +
+        '<video id="video-player" class="video-player" preload="auto" playsinline controls poster="' + safeThumbnail + '">' +
         (videoSrc ? '<source src="' + videoSrc + '" type="' + mimeType + '">' : '') +
         'Your browser does not support the video tag.' +
         '</video>' +
@@ -3092,6 +3194,20 @@ app.get('/watch', (req, res) => {
       /<div class="video-player-wrapper" id="player-wrapper">[\s\S]*?<\/div>\s*<\/div>\s*<\/div>/i,
       '<div class="video-player-wrapper" id="player-wrapper">\n' + ssrPlayerHtml + '\n      </div>'
     );
+    if (typeof video !== 'undefined' && video) {
+      const cdnVideo = withCdnUrls(video);
+      const serialized = JSON.stringify(cdnVideo)
+        .replace(/</g, '\\u003c')
+        .replace(/>/g, '\\u003e')
+        .replace(/\u2028/g, '\\u2028')
+        .replace(/\u2029/g, '\\u2029');
+      const injectTag = '<script>window.__sxvInitialVideo=' + serialized + ';</script>';
+      if (html.includes('<!--SXV_SSR_VIDEO-->')) {
+        html = html.replace('<!--SXV_SSR_VIDEO-->', injectTag);
+      } else {
+        html = html.replace('</head>', injectTag + '\n</head>');
+      }
+    }
 
     // SSR 2: Model badge
     if (video.modelName) {
@@ -3127,6 +3243,11 @@ app.get('/watch', (req, res) => {
     });
     if (ssrRelated) {
       html = html.replace(/<div class="video-grid" id="related-grid"><\/div>/i, '<div class="video-grid" id="related-grid">\n' + ssrRelated + '</div>');
+    }
+    if (R2_CDN_ORIGIN) {
+      R2_ORIGIN_ALIASES.forEach((origin) => {
+        html = html.split(origin).join(R2_CDN_ORIGIN);
+      });
     }
 
     // Attach watch tracking script
